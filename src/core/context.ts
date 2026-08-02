@@ -108,7 +108,7 @@ export async function detectProject(root: string): Promise<ProjectInfo> {
       followSymbolicLinks: false,
       suppressErrors: true,
     });
-    const visible = all.filter((f) => !isSecretPath(f) && !isBinaryPath(f));
+    const visible = all.filter((f) => !hasControlCharacters(f) && !isSecretPath(f) && !isBinaryPath(f));
     info.totalFiles = visible.length;
     info.files = visible.sort().slice(0, LIMITS.seededFiles);
   } catch {
@@ -191,7 +191,7 @@ export async function findRelevantFiles(root: string, query: string, limit = 8):
       suppressErrors: true,
     });
     // Never rank, read or suggest credential or binary files.
-    files = all.filter((f) => !isSecretPath(f) && !isBinaryPath(f));
+    files = all.filter((f) => !hasControlCharacters(f) && !isSecretPath(f) && !isBinaryPath(f));
   } catch {
     return [];
   }
@@ -221,6 +221,10 @@ export async function findRelevantFiles(root: string, query: string, limit = 8):
 
 /** Budget so this stays cheap on large repositories. */
 const CONTENT_SCAN = { maxFiles: 400, maxFileBytes: 256 * 1024, maxTotalBytes: 8 * 1024 * 1024 };
+
+function hasControlCharacters(value: string): boolean {
+  return /[\x00-\x1f\x7f]/.test(value);
+}
 
 async function scoreByContent(
   root: string,
@@ -281,31 +285,55 @@ export function fitToContext<T extends { role: string; content: string }>(
   messages: T[],
   contextTokens: number,
 ): { messages: T[]; dropped: number } {
-  if (messages.length <= 2) return { messages, dropped: 0 };
-
-  const budget = Math.max(2000, (contextTokens - REPLY_RESERVE_TOKENS) * CHARS_PER_TOKEN);
+  const budget = Math.floor(Math.max(2000, (contextTokens - REPLY_RESERVE_TOKENS) * CHARS_PER_TOKEN));
   const [system, ...rest] = messages;
+  if (!system) return { messages: [], dropped: 0 };
 
-  let total = system.content.length;
+  // Preserve both the identity/tool contract at the start and the safety rules
+  // at the end if project metadata makes the system message too large.
+  const systemLimit = Math.max(1000, Math.min(system.content.length, Math.floor(budget * 0.65)));
+  const fittedSystem = { ...system, content: truncateMiddle(system.content, systemLimit, 'system prompt') };
+  let remaining = Math.max(0, budget - fittedSystem.content.length);
   const kept: T[] = [];
-  // Walk backwards: the newest exchanges are the ones worth keeping.
+  let dropped = 0;
+
   for (let i = rest.length - 1; i >= 0; i--) {
-    const size = rest[i].content.length;
-    if (kept.length > 0 && total + size > budget) break;
-    total += size;
-    kept.unshift(rest[i]);
+    if (remaining <= 0) { dropped += i + 1; break; }
+    const message = rest[i];
+    if (message.content.length <= remaining) {
+      kept.unshift(message);
+      remaining -= message.content.length;
+      continue;
+    }
+    // The newest user request must survive, but it must never be able to evict
+    // the system prompt by exceeding the context window.
+    const alreadyKept = kept.length > 0;
+    if (!alreadyKept) {
+      kept.unshift({ ...message, content: truncateMiddle(message.content, remaining, 'message') });
+    }
+    dropped += alreadyKept ? i + 1 : i;
+    break;
   }
 
-  const dropped = rest.length - kept.length;
   if (dropped > 0) {
-    kept.unshift({
+    const notice = {
       role: 'user',
       content:
         `[${dropped} earlier step(s) dropped to stay within the context window. ` +
         'Re-read a file with read_file if you need its contents again.]',
-    } as T);
+    } as T;
+    if (notice.content.length <= remaining) kept.unshift(notice);
   }
-  return { messages: [system, ...kept], dropped };
+  return { messages: [fittedSystem as T, ...kept], dropped };
+}
+
+function truncateMiddle(text: string, max: number, label: string): string {
+  if (text.length <= max) return text;
+  if (max <= 80) return text.slice(0, Math.max(0, max));
+  const marker = `\n… [${label} truncated] …\n`;
+  const available = max - marker.length;
+  const head = Math.ceil(available / 2);
+  return text.slice(0, head) + marker + text.slice(text.length - (available - head));
 }
 
 /** Trims conversation history so the prompt stays within budget. */

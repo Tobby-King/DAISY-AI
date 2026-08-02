@@ -1,8 +1,9 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { execFileSync } from 'child_process';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { checkpointWarning } from '../src/core/git';
+import { checkpointWarning, gitDiff, gitStatus } from '../src/core/git';
 import { canUseTool, checkCommand, isSafeCommand, resolveWorkspacePath } from '../src/core/permissions';
 import { findRelevantFiles } from '../src/core/context';
 import { compileSearchRegex, executeTool, normaliseArgs, splitCommand, ToolContext } from '../src/core/tools';
@@ -156,13 +157,74 @@ describe('command safety', () => {
     expect(result.error).toMatch(/declined/);
   });
 
-  it('allows only recognised validation commands when approval is disabled', async () => {
+  it('replays an identical command instead of re-running it', async () => {
+    // Observed with a real model: it ran the same verification command four
+    // times in a row, burning half the action budget at ~60s per turn.
+    let approvals = 0;
+    const counting: Approvals = {
+      async approveEdit() {
+        return true;
+      },
+      async approveCommand() {
+        approvals++;
+        return true;
+      },
+    };
+    const marker = path.join(workspace, 'ran.txt');
+    fs.rmSync(marker, { force: true });
+    fs.writeFileSync(
+      path.join(workspace, 'counter.js'),
+      "require('fs').appendFileSync(__dirname + '/ran.txt', 'x');\n",
+    );
+    const ctx = context({ approvals: counting, commandCache: new Map<string, string>() });
+    const cmd = { tool: 'run_command' as const, args: { command: 'node counter.js' } };
+
+    const first = await executeTool(cmd, ctx);
+    expect(first.success).toBe(true);
+    const second = await executeTool(cmd, ctx);
+    expect(second.success).toBe(true);
+    expect(second.data).toMatch(/Replayed/);
+
+    // Ran once, approved once — the replay started no process.
+    expect(fs.readFileSync(marker, 'utf8')).toBe('x');
+    expect(approvals).toBe(1);
+
+    // An edit must make the next run genuinely execute again.
+    await executeTool(
+      { tool: 'write_file', args: { path: 'cache-bust.ts', content: 'export const x = 1;\n', reason: 'test' } },
+      ctx,
+    );
+    const third = await executeTool(cmd, ctx);
+    expect(third.data).not.toMatch(/Replayed/);
+    expect(fs.readFileSync(marker, 'utf8')).toBe('xx');
+  });
+
+  it('never replays a failed command', async () => {
+    const ctx = context({ approvals: approveEverything, commandCache: new Map<string, string>() });
+    const cmd = { tool: 'run_command' as const, args: { command: 'node -e process.exit(3)' } };
+    const first = await executeTool(cmd, ctx);
+    expect(first.success).toBe(false);
+    const second = await executeTool(cmd, ctx);
+    expect(second.success).toBe(false);
+    expect(String(second.error)).not.toMatch(/Replayed/);
+  });
+
+  it('still requires approval when legacy configuration disables it', async () => {
     const result = await executeTool(
       { tool: 'run_command', args: { command: 'node -e "process.exit()"' } },
       context({ config: { ...DEFAULT_CONFIG, requireCommandApproval: false } }),
     );
     expect(result.success).toBe(false);
-    expect(result.error).toMatch(/requires approval/);
+    expect(result.error).toMatch(/declined/);
+  });
+
+  it('rejects absolute glob patterns and hides protected filenames', async () => {
+    const absolute = await executeTool({ tool: 'list_files', args: { glob: '/etc/*' } }, context());
+    expect(absolute.success).toBe(false);
+    expect(absolute.error).toMatch(/Absolute glob/);
+    const listed = await executeTool({ tool: 'list_files', args: {} }, context());
+    expect(listed.success).toBe(true);
+    expect(listed.data).not.toContain('.env');
   });
 });
 
@@ -257,6 +319,37 @@ describe('git checkpoint warning', () => {
   });
 });
 
+describe('protected Git output', () => {
+  it('hides secret paths and content from status and repository-wide diffs', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'daisy-git-safe-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: root });
+      execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: root });
+      execFileSync('git', ['config', 'user.name', 'Test'], { cwd: root });
+      fs.writeFileSync(path.join(root, 'safe.txt'), 'safe before\n');
+      fs.writeFileSync(path.join(root, 'credentials.json'), '{"token":"before"}\n');
+      execFileSync('git', ['add', '.'], { cwd: root });
+      execFileSync('git', ['commit', '-qm', 'base'], { cwd: root });
+      fs.writeFileSync(path.join(root, 'safe.txt'), 'safe after\n');
+      fs.writeFileSync(path.join(root, 'credentials.json'), '{"token":"TOP-SECRET"}\n');
+
+      const status = await gitStatus(root);
+      expect(status.success).toBe(true);
+      expect(status.data?.changed).toContain('safe.txt');
+      expect(status.data?.changed).not.toContain('credentials.json');
+      expect(status.data?.hidden).toBeGreaterThan(0);
+
+      const diff = await gitDiff(root);
+      expect(diff.success).toBe(true);
+      expect(diff.data).toContain('safe after');
+      expect(diff.data).not.toContain('TOP-SECRET');
+      expect(diff.data).not.toContain('credentials.json');
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('file tools', () => {
   it('reads a file inside the workspace', async () => {
     const result = await executeTool({ tool: 'read_file', args: { path: 'hello.ts' } }, context());
@@ -277,6 +370,15 @@ describe('file tools', () => {
     );
     expect(result.success).toBe(false);
     expect(fs.existsSync(path.join(workspace, 'denied.ts'))).toBe(false);
+  });
+
+  it('still requires edit approval when legacy configuration disables it', async () => {
+    const result = await executeTool(
+      { tool: 'write_file', args: { path: 'legacy-bypass.ts', content: 'x' } },
+      context({ config: { ...DEFAULT_CONFIG, requireEditApproval: false } }),
+    );
+    expect(result.success).toBe(false);
+    expect(fs.existsSync(path.join(workspace, 'legacy-bypass.ts'))).toBe(false);
   });
 
   it('writes when approval is granted', async () => {
@@ -353,5 +455,16 @@ describe('file tools', () => {
     const result = await executeTool({ tool: 'apply_patch', args: { path: 'hello.ts', patch, reason: 'test' } }, ctx);
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/SEARCH text was not found/);
+  });
+
+  it('rejects partially malformed multi-block patches', async () => {
+    const ctx = context({ approvals: approveEverything });
+    const patch = [
+      '<<<<<<< SEARCH', 'export const hello = 1;', '=======', 'export const hello = 2;', '>>>>>>> REPLACE',
+      '<<<<<<< SEARCH', 'incomplete block',
+    ].join('\n');
+    const result = await executeTool({ tool: 'apply_patch', args: { path: 'hello.ts', patch } }, ctx);
+    expect(result.success).toBe(false);
+    expect(fs.readFileSync(path.join(workspace, 'hello.ts'), 'utf8')).toContain('hello = 1');
   });
 });

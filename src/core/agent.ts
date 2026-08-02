@@ -1,3 +1,4 @@
+import { CodeIndex, loadIndex, searchIndex } from './codeIndex';
 import {
   detectProject,
   findRelevantFiles,
@@ -10,7 +11,17 @@ import {
   truncate,
 } from './context';
 import { OllamaClient, suggestModels } from './ollama';
-import { executeTool, PATCH_FORMAT, TOOL_NAMES, TOOL_REFERENCE, ToolContext } from './tools';
+import { loadSession, saveSession } from './session';
+import { describeToolCall, describeToolReason, describeToolResult, StepReporter } from './steps';
+import {
+  executeTool,
+  newSessionPolicy,
+  PATCH_FORMAT,
+  SessionPolicy,
+  TOOL_NAMES,
+  TOOL_REFERENCE,
+  ToolContext,
+} from './tools';
 import {
   AgentEvents,
   AgentRunResult,
@@ -21,6 +32,7 @@ import {
   normaliseConfig,
   Mode,
   RunOptions,
+  RunSummary,
   ToolCall,
   ToolName,
 } from './types';
@@ -28,12 +40,20 @@ import {
 /** How much grounding to gather before the model's first turn. */
 const PRELOAD_FILES = 3;
 const PRELOAD_CHARS = 12_000;
+/** Tool calls honoured from a single reply. */
+const MAX_CALLS_PER_REPLY = 3;
 
 export interface AgentOptions {
   workspaceRoot: string;
   config: DaisyConfig;
   approvals?: Approvals;
   mode?: Mode;
+  /**
+   * Whether the conversation is remembered between sessions. True for the
+   * long-lived front ends (the interactive CLI, the VS Code panel); false for
+   * one-shot commands, which should neither inherit nor overwrite a session.
+   */
+  persistSession?: boolean;
 }
 
 export class Agent {
@@ -41,15 +61,21 @@ export class Agent {
   readonly workspaceRoot: string;
   config: DaisyConfig;
   mode: Mode;
+  /** "Always allow" answers for this session. In memory only. */
+  readonly policy: SessionPolicy = newSessionPolicy();
   private approvals: Approvals;
   private history: ChatMessage[] = [];
   private project?: ProjectInfo;
+  private index?: CodeIndex | null;
+  private restored = false;
+  private readonly persistSession: boolean;
 
   constructor(opts: AgentOptions) {
     this.workspaceRoot = opts.workspaceRoot;
     this.config = normaliseConfig(opts.config);
     this.mode = opts.mode ?? 'plan';
     this.approvals = opts.approvals ?? denyAll;
+    this.persistSession = opts.persistSession !== false;
     this.ollama = new OllamaClient(this.config.ollamaHost);
   }
 
@@ -65,6 +91,24 @@ export class Agent {
 
   clearHistory(): void {
     this.history = [];
+    this.restored = true;
+    if (this.persistSession) void saveSession(this.workspaceRoot, []);
+  }
+
+  get messages(): ChatMessage[] {
+    return [...this.history];
+  }
+
+  /**
+   * Restores the previous conversation for this workspace, once per agent.
+   * A new session that never asks anything leaves the stored one untouched.
+   */
+  async restoreSession(): Promise<number> {
+    if (this.restored || !this.persistSession) return this.history.length;
+    this.restored = true;
+    const stored = await loadSession(this.workspaceRoot);
+    if (stored.length && this.history.length === 0) this.history = stored;
+    return this.history.length;
   }
 
   /** Refreshes the cached project summary. */
@@ -75,6 +119,15 @@ export class Agent {
 
   invalidateProject(): void {
     this.project = undefined;
+    this.index = undefined;
+  }
+
+  /** Loads the code index from disk once, if one has been built. */
+  async codeIndex(): Promise<CodeIndex | null> {
+    if (this.index === undefined) {
+      this.index = this.config.useCodeIndex ? await loadIndex(this.workspaceRoot) : null;
+    }
+    return this.index;
   }
 
   /** Chooses the model for a run: explicit override, else mode-based routing. */
@@ -90,13 +143,39 @@ export class Agent {
   }
 
   /**
+   * Ranks the files worth reading for this request.
+   *
+   * The cached index answers best when it exists — BM25 over real terms plus
+   * declared symbols, and cosine similarity when the index carries vectors.
+   * Without an index this falls back to the filename-and-content scan, which
+   * needs no build step but re-reads the workspace every time.
+   */
+  private async rank(query: string, ollama: OllamaClient): Promise<{ files: string[]; source: string }> {
+    const index = await this.codeIndex();
+    if (!index || index.files.length === 0) {
+      return { files: await findRelevantFiles(this.workspaceRoot, query), source: 'live scan' };
+    }
+
+    let vector: number[] | undefined;
+    if (index.embeddingModel && index.files.some((f) => f.vector?.length)) {
+      const embedded = await ollama.embed(index.embeddingModel, [query]).catch(() => null);
+      if (embedded?.success && embedded.data![0]?.length) vector = embedded.data![0];
+    }
+    const hits = searchIndex(index, query, { vector });
+    return {
+      files: hits.map((hit) => hit.path),
+      source: vector ? `index, ${index.files.length} files, semantic` : `index, ${index.files.length} files`,
+    };
+  }
+
+  /**
    * Reads the few files most related to the request before the first model
    * turn. Small local models rarely open a file on their own, so grounding
    * them up front matters more than waiting for a tool call that never comes.
    */
-  private async preload(ctx: ToolContext, hints: string[], events: AgentEvents): Promise<string | null> {
+  private async preload(ctx: ToolContext, hints: string[]): Promise<{ text: string | null; loaded: string[] }> {
     const targets = hints.slice(0, PRELOAD_FILES);
-    if (targets.length === 0) return null;
+    if (targets.length === 0) return { text: null, loaded: [] };
 
     const excerpts: string[] = [];
     const loaded: string[] = [];
@@ -112,36 +191,83 @@ export class Agent {
       loaded.push(target);
     }
 
-    if (excerpts.length === 0) return null;
-    events.onNotice?.(`Read ${loaded.length} relevant file(s): ${loaded.join(', ')}`);
+    if (excerpts.length === 0) return { text: null, loaded: [] };
 
-    return [
-      'PRELOADED FILE CONTENTS — DAISY already read these for you. They are the real,',
-      'current contents. Base your answer on them and do not call read_file for these paths.',
-      '',
-      excerpts.join('\n\n'),
-    ].join('\n');
+    return {
+      loaded,
+      text: [
+        'PRELOADED FILE CONTENTS — DAISY already read these for you. They are the real,',
+        'current contents. Base your answer on them and do not call read_file for these paths.',
+        '',
+        excerpts.join('\n\n'),
+      ].join('\n'),
+    };
   }
 
   async run(userMessage: string, opts: RunOptions = {}, events: AgentEvents = {}): Promise<AgentRunResult> {
+    const startedAt = Date.now();
+    const steps = new StepReporter(events);
     const mode = opts.mode ?? this.mode;
-    const model = await this.resolveModel(mode, opts.model);
+    const config = { ...this.config };
+    const ollama = new OllamaClient(config.ollamaHost);
+
+    await this.restoreSession();
+
+    let model = opts.model || (mode === 'plan' ? config.reasoningModel : config.codingModel);
+    if (!model) {
+      const picking = steps.begin('scan', 'Choose a model', 'no model configured for this mode');
+      const models = await ollama.listModels();
+      if (!models.success) {
+        picking.fail(models.error);
+        throw new Error(models.error);
+      }
+      const suggested = suggestModels(models.data!);
+      model = mode === 'plan' ? suggested.reasoning : suggested.coding;
+      picking.done(model);
+    }
+
+    const scanning = steps.begin('scan', 'Inspect the project', this.project ? 'using the cached summary' : 'reading configuration and file list');
     const project = await this.project_();
+    scanning.done(`${project.name} · ${project.kind} · ${project.totalFiles} file(s) · ${project.git}`);
 
     const ctx: ToolContext = {
       workspaceRoot: this.workspaceRoot,
       mode,
-      config: this.config,
+      config,
       approvals: this.approvals,
       changedFiles: new Set<string>(),
+      commandCache: new Map<string, string>(),
       signal: opts.signal,
+      index: await this.codeIndex(),
+      policy: this.policy,
+      commands: [],
     };
 
     // A greeting should not send DAISY reading files across the workspace.
-    const hints = needsProjectContext(userMessage)
-      ? await findRelevantFiles(this.workspaceRoot, userMessage)
-      : [];
-    const preloaded = await this.preload(ctx, hints, events);
+    let hints: string[] = [];
+    if (needsProjectContext(userMessage)) {
+      const ranking = steps.begin('context', 'Find the files this touches');
+      const ranked = await this.rank(userMessage, ollama);
+      hints = ranked.files;
+      ranking.done(hints.length ? `${hints.slice(0, 5).join(', ')} (${ranked.source})` : `nothing matched (${ranked.source})`);
+    }
+
+    // Explicit @-mentions outrank anything the ranker guessed.
+    const attachments = (opts.attachments ?? []).filter((file) => typeof file === 'string' && file.trim());
+    if (attachments.length) hints = [...new Set([...attachments, ...hints])];
+
+    let preloaded: string | null = null;
+    if (hints.length) {
+      const reading = steps.begin('context', `Read ${Math.min(hints.length, PRELOAD_FILES)} relevant file(s)`);
+      const result = await this.preload(ctx, hints);
+      preloaded = result.text;
+      if (result.loaded.length) {
+        reading.done(result.loaded.join(', '));
+        events.onNotice?.(`Read ${result.loaded.length} relevant file(s): ${result.loaded.join(', ')}`);
+      } else {
+        reading.skip('none could be read');
+      }
+    }
 
     const messages: ChatMessage[] = [
       { role: 'system', content: systemPrompt(mode, project, hints) },
@@ -150,7 +276,7 @@ export class Agent {
       { role: 'user', content: userMessage },
     ];
 
-    const maxActions = Math.max(1, this.config.maxToolActions || 8);
+    const maxActions = Math.max(1, config.maxToolActions || 8);
     let actions = 0;
     let finalText = '';
     let consecutiveErrors = 0;
@@ -176,17 +302,23 @@ export class Agent {
         }
       };
 
-      const fitted = fitToContext(messages, this.config.contextTokens);
+      const fitted = fitToContext(messages, config.contextTokens);
       if (fitted.dropped > 0) {
+        steps.note('context', 'Trim the conversation', `dropped ${fitted.dropped} earlier step(s) to fit the context window`);
         events.onNotice?.(`Context full — dropped ${fitted.dropped} earlier step(s).`);
       }
 
-      const reply = await this.ollama.chat({
+      const thinking = steps.begin(
+        'think',
+        turn === 0 ? `Ask ${model}` : `Ask ${model} again`,
+        `${maxActions - actions} tool action(s) left`,
+      );
+      const reply = await ollama.chat({
         model,
         messages: fitted.messages,
         signal: opts.signal,
-        contextTokens: this.config.contextTokens,
-        keepAlive: this.config.keepAlive,
+        contextTokens: config.contextTokens,
+        keepAlive: config.keepAlive,
         onToken: (token) => {
           streamed += token;
           flush(false);
@@ -194,21 +326,41 @@ export class Agent {
       });
 
       if (!reply.success) {
+        thinking.fail(reply.error);
         finalText = reply.error!;
         events.onNotice?.(reply.error!);
         break;
       }
 
       const text = reply.data!;
+      const calls = extractToolCalls(text);
+      // An answer with no tool call finishes streaming here. Flushing the held
+      // back tail before the step closes keeps the prose in one piece instead
+      // of straddling the step's own output.
+      if (calls.length === 0 && !text.includes(TOOL_FENCE)) flush(true);
+      thinking.done(`${text.length} characters`);
+
       if (opts.signal?.aborted) {
         events.onNotice?.('Cancelled.');
         break;
       }
       if (process.env.DAISY_DEBUG) events.onNotice?.(`RAW REPLY:\n${truncate(text, 2000, 'reply')}`);
-      const call = extractToolCall(text);
 
-      if (!call) {
-        flush(true);
+      if (calls.length === 0 && text.includes(TOOL_FENCE)) {
+        actions++;
+        const error = 'Malformed or unknown DAISY tool call. Use one documented tool with valid JSON arguments.';
+        steps.note('tool', 'Understand the tool call', error);
+        events.onNotice?.(error);
+        if (actions >= maxActions) {
+          finalText = error;
+          break;
+        }
+        messages.push({ role: 'assistant', content: text });
+        messages.push({ role: 'user', content: `${error}\nSend a corrected tool call, or answer in prose.` });
+        continue;
+      }
+
+      if (calls.length === 0) {
         finalText = stripToolFence(text).trim();
         remember = true;
         break;
@@ -216,56 +368,100 @@ export class Agent {
 
       if (actions >= maxActions) {
         events.onNotice?.(`Reached the limit of ${maxActions} tool actions.`);
+        steps.note('tool', 'Stop', `the limit of ${maxActions} tool actions was reached`);
         finalText = stripToolFence(text).trim() || 'Stopped after reaching the tool action limit.';
         events.onToken?.(finalText);
         remember = true;
         break;
       }
 
-      actions++;
-      events.onToolStart?.(call);
-      const result = await executeTool(call, ctx);
-      events.onToolEnd?.(call, result);
+      // A reply may carry more than one call. They run in order, and the budget
+      // is shared, so a model cannot buy extra actions by batching them.
+      const results: string[] = [];
+      let stuck = '';
+      for (const call of calls.slice(0, MAX_CALLS_PER_REPLY)) {
+        if (actions >= maxActions || opts.signal?.aborted) break;
+        actions++;
 
-      // A model that repeats the same failing call will otherwise burn the
-      // whole budget without making progress.
-      if (!result.success) {
-        consecutiveErrors = result.error === lastError ? consecutiveErrors + 1 : 1;
-        lastError = result.error ?? '';
-        if (consecutiveErrors >= 3) {
-          const stuck = `Stopped: ${call.tool} failed the same way ${consecutiveErrors} times.\n${lastError}`;
-          events.onNotice?.(stuck);
-          finalText = stuck;
-          remember = true;
-          break;
+        const step = steps.begin('tool', describeToolCall(call), describeToolReason(call), maxActions - actions);
+        events.onToolStart?.(call);
+        const result = await executeTool(call, ctx);
+        events.onToolEnd?.(call, result);
+        if (result.success) step.done(describeToolResult(call, result));
+        else step.fail(describeToolResult(call, result));
+
+        results.push(
+          `TOOL RESULT (${call.tool}) — ${result.success ? 'success' : 'error'}:\n` +
+            truncate(result.success ? String(result.data ?? '') : String(result.error), LIMITS.excerptChars, 'result'),
+        );
+
+        // A model that repeats the same failing call will otherwise burn the
+        // whole budget without making progress.
+        if (!result.success) {
+          consecutiveErrors = result.error === lastError ? consecutiveErrors + 1 : 1;
+          lastError = result.error ?? '';
+          if (consecutiveErrors >= 3) {
+            stuck = `Stopped: ${call.tool} failed the same way ${consecutiveErrors} times.\n${lastError}`;
+            break;
+          }
+        } else {
+          consecutiveErrors = 0;
+          lastError = '';
         }
-      } else {
-        consecutiveErrors = 0;
-        lastError = '';
+      }
+
+      if (stuck) {
+        events.onNotice?.(stuck);
+        finalText = stuck;
+        remember = true;
+        break;
       }
 
       messages.push({ role: 'assistant', content: text });
       messages.push({
         role: 'user',
         content:
-          `TOOL RESULT (${call.tool}) — ${result.success ? 'success' : 'error'}:\n` +
-          truncate(result.success ? String(result.data ?? '') : String(result.error), LIMITS.excerptChars, 'result') +
-          `\n\nContinue. ${maxActions - actions} tool action(s) remain. Answer directly when you have enough information.`,
+          `${results.join('\n\n')}\n\nContinue. ${maxActions - actions} tool action(s) remain. ` +
+          'Answer directly when you have enough information.',
       });
     }
 
     if (remember && !opts.signal?.aborted) {
       this.history.push({ role: 'user', content: userMessage });
       this.history.push({ role: 'assistant', content: finalText });
+      if (this.persistSession) await saveSession(this.workspaceRoot, this.history).catch(() => undefined);
     }
+    if (ctx.changedFiles.size) this.invalidateProject();
+
+    const summary: RunSummary = {
+      steps: steps.count,
+      toolActions: actions,
+      changedFiles: [...ctx.changedFiles],
+      commands: ctx.commands ?? [],
+      ms: Date.now() - startedAt,
+      model,
+    };
+    steps.note('summary', 'Done', describeSummary(summary));
+    events.onSummary?.(summary);
 
     return {
       text: finalText,
-      changedFiles: [...ctx.changedFiles],
+      changedFiles: summary.changedFiles,
       toolActions: actions,
       model,
+      summary,
     };
   }
+}
+
+export function describeSummary(summary: RunSummary): string {
+  const parts = [`${summary.toolActions} tool action(s)`];
+  if (summary.changedFiles.length) parts.push(`${summary.changedFiles.length} file(s) changed`);
+  const failed = summary.commands.filter((c) => !c.passed).length;
+  if (summary.commands.length) {
+    parts.push(`${summary.commands.length} command(s)${failed ? `, ${failed} failed` : ' passed'}`);
+  }
+  return parts.join(' · ');
 }
 
 /* ------------------------------------------------------------- prompting */
@@ -275,20 +471,22 @@ function systemPrompt(mode: Mode, project: ProjectInfo, hints: string[]): string
     mode === 'plan'
       ? [
           'MODE: PLAN (read-only).',
-          'You may only use: list_files, read_file, search_text, git_status, git_diff.',
-          'You must not write files, patch files or run commands.',
+          'You may only use: list_files, read_file, search_text, find_symbol, git_status, git_diff.',
+          'You must not write files, patch files, delete, rename, commit or run commands.',
           'Investigate first, then answer with an explanation or a numbered implementation plan.',
         ]
       : [
           'MODE: BUILD.',
-          'You may use every tool. Every file change and command requires the user\'s approval.',
+          "You may use every tool. Every file change, command and commit requires the user's approval.",
           'Read a file before patching it. Prefer apply_patch over write_file for existing files.',
+          'Deleting and renaming are allowed but permanent to the working tree — do them only when asked,',
+          'and say what you are doing first.',
           'After changing code, propose a validation command such as "npm run build" or "npm test".',
-          'Never delete files. Never run git push or git commit.',
+          'Only commit when the user asks for a commit. Never push.',
         ];
 
   return [
-    'You are DAISY AI, a local coding assistant running on the user\'s machine through Ollama.',
+    "You are DAISY AI, a local coding assistant running on the user's machine through Ollama.",
     '',
     modeRules.join('\n'),
     '',
@@ -296,7 +494,9 @@ function systemPrompt(mode: Mode, project: ProjectInfo, hints: string[]): string
     '```daisy-tool',
     '{"tool": "read_file", "args": {"path": "src/index.ts"}}',
     '```',
-    'One tool call per reply. Its result comes back to you as a TOOL RESULT message.',
+    `One tool call per reply is normal. You may send up to ${MAX_CALLS_PER_REPLY} blocks in one reply when the`,
+    'actions are independent (for example reading three different files). Each block costs one action.',
+    'Their results come back to you as TOOL RESULT messages.',
     'When you have gathered enough information, reply with prose only and no tool block.',
     '',
     TOOL_REFERENCE,
@@ -327,18 +527,38 @@ function systemPrompt(mode: Mode, project: ProjectInfo, hints: string[]): string
 
 export const TOOL_FENCE = '```daisy-tool';
 // The closing fence is optional: models often stop generating without it.
-const FENCE = /```daisy-tool\s*([\s\S]*?)(?:```|$)/;
+const FENCE_ALL = /```daisy-tool\s*([\s\S]*?)(?:```|$)/g;
 
 /**
- * Extracts the first tool call from a model reply.
+ * Extracts every tool call from a model reply, in order.
  *
  * Local models routinely emit JSON that `JSON.parse` rejects — raw newlines
  * and unescaped quotes inside a patch string are the common case — so a
  * lenient scanner backs up the strict parse rather than dropping the call.
  */
+export function extractToolCalls(text: string): ToolCall[] {
+  const calls: ToolCall[] = [];
+  FENCE_ALL.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = FENCE_ALL.exec(text)) !== null) {
+    const call = parseCall(match[1]?.trim());
+    if (call) calls.push(call);
+    if (calls.length >= MAX_CALLS_PER_REPLY) break;
+    // An unterminated block runs to the end of the reply; nothing follows it.
+    if (FENCE_ALL.lastIndex >= text.length) break;
+  }
+  if (calls.length > 0) return calls;
+
+  const bare = parseCall(bareJsonCandidate(text)?.trim());
+  return bare ? [bare] : [];
+}
+
+/** First tool call in a reply, or null. */
 export function extractToolCall(text: string): ToolCall | null {
-  const fenced = FENCE.exec(text);
-  const raw = (fenced ? fenced[1] : bareJsonCandidate(text))?.trim();
+  return extractToolCalls(text)[0] ?? null;
+}
+
+function parseCall(raw?: string): ToolCall | null {
   if (!raw) return null;
 
   let tool: ToolName | null = null;
@@ -371,7 +591,7 @@ export function extractToolCall(text: string): ToolCall | null {
   return { tool, args };
 }
 
-const LOOSE_KEYS = ['path', 'patch', 'content', 'command', 'query', 'glob', 'reason'];
+const LOOSE_KEYS = ['path', 'target', 'patch', 'content', 'command', 'query', 'name', 'message', 'glob', 'reason'];
 
 /**
  * Pulls `"key": "value"` pairs out of near-JSON, treating a quote as the end
@@ -413,6 +633,6 @@ function bareJsonCandidate(text: string): string | null {
 }
 
 export function stripToolFence(text: string): string {
-  // Matches FENCE: an unterminated block runs to the end of the reply.
+  // Matches FENCE_ALL: an unterminated block runs to the end of the reply.
   return text.replace(/```daisy-tool[\s\S]*?(?:```|$)/g, '').trim();
 }

@@ -29,6 +29,11 @@ const hooks = {
   configListeners: [],
   textDocuments: [],   // open editors; set isDirty to exercise the unsaved guard
   saved: [],           // paths saved via doc.save()
+  statusBarItems: [],  // items created by the inline-completion provider
+  inlineProviders: [], // {selector, provider}
+  clipboard: [],       // text written by the panel's copy button
+  progressRuns: [],    // {title, cancellable}
+  workspaceFolders: undefined, // set for multi-root tests; falls back to workspaceFolder
 };
 
 function reset(workspaceFolder, config) {
@@ -51,8 +56,13 @@ function reset(workspaceFolder, config) {
   hooks.configListeners.length = 0;
   hooks.textDocuments.length = 0;
   hooks.saved.length = 0;
+  hooks.statusBarItems.length = 0;
+  hooks.inlineProviders.length = 0;
+  hooks.clipboard.length = 0;
+  hooks.progressRuns.length = 0;
   hooks.config = Object.assign({}, config);
   hooks.workspaceFolder = workspaceFolder;
+  hooks.workspaceFolders = undefined;
   hooks.activeTextEditor = undefined;
 }
 
@@ -164,6 +174,13 @@ const workspace = {
     return hooks.textDocuments;
   },
   get workspaceFolders() {
+    if (hooks.workspaceFolders) {
+      return hooks.workspaceFolders.map((folder, index) => ({
+        uri: Uri.file(folder),
+        name: path.basename(folder),
+        index,
+      }));
+    }
     return hooks.workspaceFolder
       ? [{ uri: Uri.file(hooks.workspaceFolder), name: path.basename(hooks.workspaceFolder), index: 0 }]
       : undefined;
@@ -215,6 +232,12 @@ const workspace = {
     hooks.configListeners.push(fn);
     return disposable();
   },
+  onDidCreateFiles() { return disposable(); },
+  onDidDeleteFiles() { return disposable(); },
+  onDidRenameFiles() { return disposable(); },
+  onDidSaveTextDocument() { return disposable(); },
+  onDidCloseTextDocument() { return disposable(); },
+  onDidChangeWorkspaceFolders() { return disposable(); },
 };
 
 /* ---------------------------------------------------------------- window */
@@ -261,6 +284,36 @@ const window = {
     hooks.inputBoxes.push(options || {});
     return nextAnswer('inputBox', options || {});
   },
+  createStatusBarItem(alignment, priority) {
+    const item = {
+      alignment,
+      priority,
+      text: '',
+      tooltip: '',
+      command: '',
+      shown: false,
+      show() { item.shown = true; },
+      hide() { item.shown = false; },
+      dispose() {},
+    };
+    hooks.statusBarItems.push(item);
+    return item;
+  },
+  /** Runs the task straight through; progress and cancellation are recorded only. */
+  async withProgress(options, task) {
+    hooks.progressRuns.push({ title: options && options.title, cancellable: !!(options && options.cancellable) });
+    const token = { isCancellationRequested: false, onCancellationRequested() { return disposable(); } };
+    return task({ report() {} }, token);
+  },
+};
+
+/* ------------------------------------------------------------- languages */
+
+const languages = {
+  registerInlineCompletionItemProvider(selector, provider) {
+    hooks.inlineProviders.push({ selector, provider });
+    return disposable();
+  },
 };
 
 /** An open editor document, as `workspace.textDocuments` would report it. */
@@ -287,13 +340,39 @@ module.exports = {
   commands,
   workspace,
   window,
+  languages,
   env: {
     async openExternal(uri) {
       hooks.externalOpens.push(uri.toString());
       return true;
     },
+    clipboard: {
+      async writeText(text) {
+        hooks.clipboard.push(text);
+      },
+    },
   },
   ConfigurationTarget: { Global: 1, Workspace: 2, WorkspaceFolder: 3 },
   Disposable: { from: () => disposable() },
   ViewColumn: { One: 1, Two: 2 },
+  StatusBarAlignment: { Left: 1, Right: 2 },
+  ProgressLocation: { SourceControl: 1, Window: 10, Notification: 15 },
+  Position: class Position {
+    constructor(line, character) {
+      this.line = line;
+      this.character = character;
+    }
+  },
+  Range: class Range {
+    constructor(start, end) {
+      this.start = start;
+      this.end = end;
+    }
+  },
+  InlineCompletionItem: class InlineCompletionItem {
+    constructor(insertText, range) {
+      this.insertText = insertText;
+      this.range = range;
+    }
+  },
 };

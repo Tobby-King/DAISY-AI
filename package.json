@@ -79,6 +79,26 @@
       {
         "command": "daisy.checkOllama",
         "title": "DAISY: Check Ollama Connection"
+      },
+      {
+        "command": "daisy.undoLastChange",
+        "title": "DAISY: Undo Last Change"
+      },
+      {
+        "command": "daisy.buildIndex",
+        "title": "DAISY: Build Code Index"
+      },
+      {
+        "command": "daisy.indexStatus",
+        "title": "DAISY: Code Index Status"
+      },
+      {
+        "command": "daisy.toggleInlineCompletions",
+        "title": "DAISY: Toggle Inline Suggestions"
+      },
+      {
+        "command": "daisy.clearConversation",
+        "title": "DAISY: Clear Conversation"
       }
     ],
     "menus": {
@@ -125,27 +145,37 @@
           "maximum": 50,
           "description": "Maximum number of tool actions DAISY may take per request."
         },
-        "daisy.requireCommandApproval": {
-          "type": "boolean",
-          "default": true,
-          "description": "Ask before running commands. When disabled, only recognized validation commands may run."
-        },
-        "daisy.requireEditApproval": {
-          "type": "boolean",
-          "default": true,
-          "description": "Ask before writing or patching any file."
-        },
         "daisy.contextTokens": {
           "type": "number",
           "default": 16384,
           "minimum": 1024,
           "maximum": 131072,
-          "description": "Context window requested from Ollama. Ollama's own default is 4096 — smaller than DAISY's prompt, so it silently truncates the system prompt. A full 8-action run reaches about 16k tokens. Lower this if you run out of memory."
+          "description": "Context window requested from Ollama. Ollama's own default is 4096 \u2014 smaller than DAISY's prompt, so it silently truncates the system prompt. A full 8-action run reaches about 16k tokens. Lower this if you run out of memory."
         },
         "daisy.keepAlive": {
           "type": "string",
           "default": "30m",
           "description": "How long Ollama keeps the model in memory between requests. Longer avoids a slow reload on each request."
+        },
+        "daisy.useCodeIndex": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use the cached code index for retrieval and find_symbol. Build it with \"DAISY: Build Code Index\"."
+        },
+        "daisy.embeddingModel": {
+          "type": "string",
+          "default": "",
+          "description": "Embedding model that adds semantic search to the code index, e.g. nomic-embed-text. Leave empty for lexical ranking only."
+        },
+        "daisy.inlineCompletions": {
+          "type": "boolean",
+          "default": false,
+          "description": "Suggest ghost-text completions as you type. A local 7B model takes a second or two per suggestion, so this is off by default."
+        },
+        "daisy.completionModel": {
+          "type": "string",
+          "default": "",
+          "description": "Model used for inline suggestions. Leave empty to auto-detect a small coder model. A 1.5B or 3B model is much faster here than a 7B."
         }
       }
     }
@@ -163,14 +193,13 @@
     "test:real": "node tests/integration/real-model.suite.js",
     "test:integration": "npm run build && npm run test:extension && npm run test:webview && npm run test:cli",
     "test:all": "npm run typecheck && npm test && npm run test:integration",
-    "package:extension": "vsce package --allow-missing-repository"
+    "package:extension": "npm run build && vsce package"
   },
   "dependencies": {
     "chalk": "^4.1.2",
     "commander": "^12.1.0",
     "fast-glob": "^3.3.2",
     "inquirer": "^8.2.6",
-    "simple-git": "^3.27.0",
     "zod": "^3.23.8"
   },
   "devDependencies": {
@@ -182,5 +211,9 @@
     "tsx": "^4.19.2",
     "typescript": "^5.6.3",
     "vitest": "^4.1.10"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Tobby-King/DAISY-AI.git"
   }
 }

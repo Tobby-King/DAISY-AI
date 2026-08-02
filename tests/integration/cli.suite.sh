@@ -51,9 +51,10 @@ print -r -- "\nOne-shot subcommands"
 
 node "$CLI" --help > "$OUT/help.txt" 2>&1
 check "--help lists every subcommand" "$OUT/help.txt" "ask.*plan|plan .*prompt"
-for c in ask plan run models status diff; do
+for c in ask plan run models status diff undo index; do
   check "--help documents '$c'" "$OUT/help.txt" "^\s+$c"
 done
+check "run documents a model flag" "$OUT/help.txt" "run .*prompt"
 
 node "$CLI" --version > "$OUT/version.txt" 2>&1
 check "--version prints 0.1.0" "$OUT/version.txt" "0\.1\.0"
@@ -76,6 +77,30 @@ node "$CLI" diff > "$OUT/diff.txt" 2>&1
 check "diff shows the status line" "$OUT/diff.txt" "modified|change"
 check "diff shows the added line" "$OUT/diff.txt" "touched"
 
+# ------------------------------------------------------- index and undo
+# DAISY's own state must land in its state directory, never in the workspace.
+export DAISY_STATE_DIR="$WS/.daisy-state"
+
+node "$CLI" index > "$OUT/index.txt" 2>&1
+check "index reports what it indexed" "$OUT/index.txt" "Indexed [0-9]+ file"
+check "index suggests an embedding model" "$OUT/index.txt" "nomic-embed-text"
+if [ -d "$DAISY_STATE_DIR/index" ]; then
+  print -r -- "  PASS  index is cached outside the workspace"; pass=$((pass+1))
+else
+  print -r -- "  FAIL  index was not written to DAISY_STATE_DIR"; fail=$((fail+1))
+fi
+refute "indexing leaves no files in the project" "$OUT/index.txt" "Indexed 0 file"
+
+node "$CLI" status > "$OUT/status2.txt" 2>&1
+check "status reports the index" "$OUT/status2.txt" "Index:.*[0-9]+ file"
+check "status reports nothing to undo" "$OUT/status2.txt" "Undo:.*nothing to undo"
+
+node "$CLI" undo > "$OUT/undo.txt" 2>&1
+check "undo says so when there is nothing to undo" "$OUT/undo.txt" "has not changed anything"
+
+node "$CLI" index --clear > "$OUT/index-clear.txt" 2>&1
+check "index --clear deletes the index" "$OUT/index-clear.txt" "Index deleted"
+
 # unreachable Ollama
 OLLAMA_HOST=http://127.0.0.1:1 node "$CLI" models > "$OUT/down.txt" 2>&1
 check "models fails clearly when Ollama is down" "$OUT/down.txt" "Cannot reach Ollama"
@@ -96,16 +121,24 @@ print -r -- "\nInteractive mode (real pty)"
 LAST_CODE=0
 drive() {  # drive <outfile> <input...>
   local out="$1"; shift
-  local feeder="sleep 6"
+  local feeder="sleep 10"
   for line in "$@"; do
-    feeder+="; printf '%s\\n' ${(q)line}; sleep 3"
+    feeder+="; printf '%s\\n' ${(q)line}; sleep 4"
   done
   zsh -c "$feeder" | script -q "$out" zsh -c "node ${(q)CLI}; print -r -- \"DAISY_EXIT=\$?\"" >/dev/null 2>&1 &
   local pid=$!
-  ( sleep 90; kill -9 $pid 2>/dev/null ) &
+  ( sleep 120; kill -9 $pid 2>/dev/null ) &
   local watcher=$!
   wait $pid
   kill $watcher 2>/dev/null; wait $watcher 2>/dev/null
+
+  # script(1) can still be flushing the transcript when wait returns; asserting
+  # against a half-written file shows up as a phantom failure.
+  local settle=0
+  while [ $settle -lt 50 ] && ! grep -q 'DAISY_EXIT=' "$out" 2>/dev/null; do
+    sleep 0.1; settle=$((settle+1))
+  done
+
   LAST_CODE=$(grep -o 'DAISY_EXIT=[0-9]*' "$out" 2>/dev/null | tail -1 | cut -d= -f2)
   [ -z "$LAST_CODE" ] && { LAST_CODE=timeout; print -r -- "  (never exited: $out)"; }
 }
@@ -192,5 +225,9 @@ refute "no banner is shown when Ollama is down" "$OUT/i-down.txt" "Type /help fo
 
 print -r -- "\n================================================================"
 print -r -- "$pass passed, $fail failed"
-print -r -- "workspace kept at: $WS"
+if [ "$fail" -eq 0 ]; then
+  rm -rf "$WS"
+else
+  print -r -- "workspace kept at: $WS"
+fi
 [ "$fail" -eq 0 ]

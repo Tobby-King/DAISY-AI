@@ -6,7 +6,7 @@ builds first). `npm test` deliberately skips them — see `vitest.config.ts`.
 
 | Suite | Command | Covers |
 | --- | --- | --- |
-| `extension.suite.js` | `npm run test:extension` | Activation, all 10 commands, the diff-approval flow, terminal integration, model routing, config changes |
+| `extension.suite.js` | `npm run test:extension` | Activation, all 10 commands, diff/command approval, model routing, config changes |
 | `webview.suite.js` | `npm run test:webview` | The chat panel's own inline script: rendering, streaming, the Stop/refresh buttons, HTML-injection safety, CSP |
 | `cli.suite.sh` | `npm run test:cli` | Every subcommand plus interactive mode over a real pty — `/mode`, `/model`, `/status`, `/diff`, `/clear`, `/exit`, Ctrl+C |
 | `real-model.suite.js` | `npm run test:real` | End-to-end against a live Ollama. Slow (minutes) and needs models installed, so it is not part of `test:integration` |

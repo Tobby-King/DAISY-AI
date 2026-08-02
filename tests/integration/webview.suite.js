@@ -37,10 +37,16 @@ function test(name, fn) {
 
 function makeElement(id, tag) {
   const el = {
-    id, tagName: tag, className: '', textContent: '', innerHTML: '', value: '',
+    id, tagName: tag, className: '', innerHTML: '', value: '',
     disabled: false, title: '', scrollTop: 0, scrollHeight: 0,
-    children: [], listeners: {},
+    style: {}, children: [], listeners: {},
+    // Setting textContent replaces the element's contents, exactly as the real
+    // DOM does — the panel relies on that to redraw a step row in place.
+    _text: '',
+    get textContent() { return this._text; },
+    set textContent(value) { this._text = value === undefined || value === null ? '' : String(value); this.children.length = 0; },
     appendChild(child) { this.children.push(child); this.scrollHeight += 10; return child; },
+    insertAdjacentText(_where, text) { this._text += text; },
     removeChild(child) { this.children = this.children.filter((c) => c !== child); },
     remove() {},
     addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
@@ -49,13 +55,29 @@ function makeElement(id, tag) {
       const cls = sel.replace('.', '');
       return this.children.find((c) => String(c.className).split(' ').includes(cls)) || null;
     },
+    /** Depth-first text of this element and everything under it. */
+    deepText() {
+      return this._text + this.children.map((c) => (c.deepText ? c.deepText() : '')).join('');
+    },
+    find(cls) {
+      if (String(this.className).split(' ').includes(cls)) return this;
+      for (const child of this.children) {
+        const hit = child.find ? child.find(cls) : null;
+        if (hit) return hit;
+      }
+      return null;
+    },
   };
   return el;
 }
 
 function makeDom() {
   const byId = {};
-  for (const id of ['log', 'input', 'send', 'stop', 'mode', 'model', 'refresh', 'dot', 'conn', 'workspace']) {
+  const ids = [
+    'log', 'input', 'send', 'stop', 'mode', 'model', 'refresh', 'dot', 'conn', 'workspace',
+    'clear', 'index', 'undo', 'mentions', 'root', 'rootrow',
+  ];
+  for (const id of ids) {
     byId[id] = makeElement(id, id === 'input' ? 'TEXTAREA' : 'DIV');
   }
   const created = [];
@@ -106,9 +128,16 @@ const dom = makeDom();
 const outbound = [];
 let messageHandler = null;
 
+/** Stands in for VS Code's per-webview state, which survives a panel reload. */
+let panelState = null;
+
 const sandbox = {
   document: dom.document,
-  acquireVsCodeApi: () => ({ postMessage: (m) => outbound.push(m) }),
+  acquireVsCodeApi: () => ({
+    postMessage: (m) => outbound.push(m),
+    setState: (s) => { panelState = JSON.parse(JSON.stringify(s)); },
+    getState: () => panelState,
+  }),
   window: {
     addEventListener(type, fn) { if (type === 'message') messageHandler = fn; },
   },
@@ -252,6 +281,129 @@ test('message text is set as textContent, never innerHTML (no HTML injection)', 
   const bubble = lastLog();
   assert.strictEqual(bubble.textContent, '<img src=x onerror="alert(1)">');
   assert.strictEqual(bubble.innerHTML, '', 'markup was written as HTML — XSS risk');
+});
+
+/* ------------------------------------------------- step-by-step narration */
+
+test('a step appears as soon as it starts and is updated in place when it ends', () => {
+  const before = logChildren().length;
+  deliver({ type: 'step', step: { id: 4, kind: 'tool', title: 'Read src/math.js', detail: 'checking the average', status: 'running' } });
+  const row = lastLog();
+  assert.strictEqual(row.className, 'msg step running');
+  assert.ok(/4\. Read src\/math\.js/.test(row.deepText()), `step title missing: ${row.deepText()}`);
+  assert.ok(/checking the average/.test(row.deepText()), 'the reason should show while it runs');
+
+  deliver({ type: 'step', step: { id: 4, kind: 'tool', title: 'Read src/math.js', status: 'done', result: '9 line(s), 210 chars', ms: 1200 } });
+  assert.strictEqual(logChildren().length, before + 1, 'a finished step must reuse its row, not add one');
+  assert.strictEqual(lastLog(), row, 'the same row should be updated');
+  assert.strictEqual(row.className, 'msg step done');
+  assert.ok(/9 line\(s\)/.test(row.deepText()), 'the outcome is missing');
+  assert.ok(/1\.2s/.test(row.deepText()), 'the duration is missing');
+});
+
+test('a failed step is marked as failed', () => {
+  deliver({ type: 'step', step: { id: 5, kind: 'tool', title: 'Run npm test', status: 'running' } });
+  deliver({ type: 'step', step: { id: 5, kind: 'tool', title: 'Run npm test', status: 'failed', result: 'exit code 1', ms: 900 } });
+  assert.strictEqual(lastLog().className, 'msg step failed');
+  assert.ok(/exit code 1/.test(lastLog().deepText()));
+});
+
+/* ------------------------------------------------------ markdown rendering */
+
+test('a finished answer renders code blocks with a copy button', () => {
+  deliver({ type: 'start' });
+  deliver({ type: 'token', text: 'Use this helper:\n\n```js\nconst a = 1;\n```\n' });
+  deliver({ type: 'end', summary: '' });
+
+  const bubble = logChildren().filter((c) => String(c.className).includes('md')).pop();
+  assert.ok(bubble, 'the answer was not rendered as markdown');
+  const block = bubble.find('block');
+  assert.ok(block, 'no code block was rendered');
+  const pre = block.children.find((c) => c.tagName === 'PRE');
+  assert.strictEqual(pre.textContent, 'const a = 1;');
+
+  outbound.length = 0;
+  const copy = block.children.find((c) => String(c.className).includes('copy'));
+  copy.dispatch('click');
+  sameMessage(lastOut(), { type: 'copy', text: 'const a = 1;' });
+});
+
+test('rendered markdown is built from text nodes, never innerHTML', () => {
+  deliver({ type: 'start' });
+  deliver({ type: 'token', text: '# Heading\n\n- <img src=x onerror="alert(1)">\n' });
+  deliver({ type: 'end', summary: '' });
+  const bubble = logChildren().filter((c) => String(c.className).includes('md')).pop();
+  assert.strictEqual(bubble.innerHTML, '', 'markup was written as HTML — XSS risk');
+  assert.ok(/<img src=x/.test(bubble.deepText()), 'the literal text should survive as text');
+});
+
+/* -------------------------------------------------------------- @-mentions */
+
+test('typing @ offers matching project files and Enter inserts one', () => {
+  deliver({
+    type: 'status', workspace: 'my-project', connected: true, models: [], mode: 'plan',
+    files: ['src/math.js', 'src/auth.ts', 'README.md'],
+  });
+  dom.byId.input.value = 'look at @ma';
+  dom.byId.input.dispatch('input');
+  const items = dom.byId.mentions.children.map((c) => c.textContent);
+  assert.deepStrictEqual(items, ['src/math.js'], `unexpected suggestions: ${items}`);
+  assert.strictEqual(dom.byId.mentions.style.display, 'block');
+
+  outbound.length = 0;
+  dom.byId.input.dispatch('keydown', { key: 'Enter', shiftKey: false, preventDefault: () => {} });
+  assert.strictEqual(dom.byId.input.value, 'look at @src/math.js ', 'the mention was not completed');
+  assert.strictEqual(outbound.length, 0, 'completing a mention must not send the prompt');
+  assert.strictEqual(dom.byId.mentions.style.display, 'none');
+});
+
+/* ---------------------------------------------------------- multi-root UI */
+
+test('a second workspace folder reveals the folder picker', () => {
+  deliver({
+    type: 'status', workspace: 'api', connected: true, models: [], mode: 'plan',
+    roots: ['/work/api', '/work/web'], root: '/work/web', files: [],
+  });
+  assert.strictEqual(dom.byId.rootrow.style.display, 'flex');
+  assert.deepStrictEqual(dom.byId.root.children.map((c) => c.textContent), ['api', 'web']);
+  assert.strictEqual(dom.byId.root.value, '/work/web');
+
+  outbound.length = 0;
+  dom.byId.root.value = '/work/api';
+  dom.byId.root.dispatch('change');
+  sameMessage(lastOut(), { type: 'root', root: '/work/api' });
+
+  deliver({ type: 'status', workspace: 'api', connected: true, models: [], mode: 'plan', roots: ['/work/api'], files: [] });
+  assert.strictEqual(dom.byId.rootrow.style.display, 'none', 'a single folder needs no picker');
+});
+
+/* -------------------------------------------------------------- transcript */
+
+test('the transcript is saved so a reloaded panel can replay it', () => {
+  deliver({ type: 'user', text: 'remember me' });
+  assert.ok(panelState && Array.isArray(panelState.history), 'nothing was persisted');
+  assert.ok(
+    panelState.history.some((e) => e.type === 'user' && e.text === 'remember me'),
+    'the question was not persisted',
+  );
+});
+
+test('Clear wipes the panel and the saved transcript', () => {
+  outbound.length = 0;
+  dom.byId.clear.dispatch('click');
+  sameMessage(lastOut(), { type: 'clear' });
+
+  deliver({ type: 'cleared' });
+  assert.strictEqual(logChildren().length, 1, 'the log should hold only the empty-state row');
+  assert.strictEqual(panelState.history.length, 0, 'the saved transcript should be empty');
+});
+
+test('Index and Undo buttons reach the extension', () => {
+  outbound.length = 0;
+  dom.byId.index.dispatch('click');
+  sameMessage(lastOut(), { type: 'index' });
+  dom.byId.undo.dispatch('click');
+  sameMessage(lastOut(), { type: 'undo' });
 });
 
 test('the CSP forbids remote script and the panel loads no external assets', () => {

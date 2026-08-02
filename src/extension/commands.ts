@@ -1,9 +1,14 @@
 import * as path from 'path';
+import * as fs from 'fs/promises';
 import * as vscode from 'vscode';
+import { buildIndex, indexAge, suggestEmbeddingModel } from '../core/codeIndex';
 import { gitDiff, gitStatus, describeStatus } from '../core/git';
-import { isWeakAtTools, OllamaClient, suggestModels } from '../core/ollama';
-import { Approvals, EditRequest, Mode } from '../core/types';
+import { describeChange, readJournal, undoLast } from '../core/history';
+import { isWeakAtTools, OllamaClient, suggestCompletionModel, suggestModels } from '../core/ollama';
+import { clearSession } from '../core/session';
+import { ApprovalDecision, Approvals, EditRequest, Mode } from '../core/types';
 import { DaisyChatViewProvider } from './chatViewProvider';
+import { DaisyInlineCompletions } from './inlineCompletions';
 import { readConfig, requireAgent, workspaceRoot } from './extension';
 
 const PREVIEW_SCHEME = 'daisy-preview';
@@ -16,11 +21,6 @@ class PreviewProvider implements vscode.TextDocumentContentProvider {
 
   set(key: string, content: string): vscode.Uri {
     this.contents.set(key, content);
-    while (this.contents.size > 20) {
-      const oldest = this.contents.keys().next().value as string | undefined;
-      if (oldest === undefined) break;
-      this.contents.delete(oldest);
-    }
     // Uri.from avoids re-encoding paths that contain spaces.
     const uri = vscode.Uri.from({ scheme: PREVIEW_SCHEME, path: key });
     this.emitter.fire(uri);
@@ -30,6 +30,15 @@ class PreviewProvider implements vscode.TextDocumentContentProvider {
   provideTextDocumentContent(uri: vscode.Uri): string {
     return this.contents.get(uri.path) ?? '';
   }
+
+  delete(uri: vscode.Uri): void {
+    this.contents.delete(uri.path);
+  }
+
+  dispose(): void {
+    this.contents.clear();
+    this.emitter.dispose();
+  }
 }
 
 const preview = new PreviewProvider();
@@ -37,17 +46,24 @@ let previewCounter = 0;
 
 /* ------------------------------------------------------------ approvals */
 
+const ALWAYS_EDITS = 'Always in this session';
+const ALWAYS_COMMANDS = 'Always in this session';
+
 export function createApprovals(root: string): Approvals {
   return {
-    async approveEdit(req: EditRequest): Promise<boolean> {
+    async approveEdit(req: EditRequest): Promise<ApprovalDecision> {
       // The core writes straight to disk. If the file has unsaved editor
       // changes, that write would silently discard them — and for a patch the
       // proposed result was computed from the on-disk text anyway, so applying
       // it would be wrong as well as destructive.
-      const absolute = path.join(root, req.path);
-      const dirty = vscode.workspace.textDocuments.find(
-        (doc) => doc.uri.scheme === 'file' && doc.uri.fsPath === absolute && doc.isDirty,
-      );
+      const absolute = path.resolve(root, req.path);
+      let dirty: vscode.TextDocument | undefined;
+      for (const doc of vscode.workspace.textDocuments) {
+        if (doc.uri.scheme === 'file' && doc.isDirty && await sameFilePath(doc.uri.fsPath, absolute)) {
+          dirty = doc;
+          break;
+        }
+      }
       if (dirty) {
         const choice = await vscode.window.showWarningMessage(
           `${req.path} has unsaved changes. DAISY will not overwrite them.`,
@@ -58,12 +74,24 @@ export function createApprovals(root: string): Approvals {
         return false;
       }
 
+      if (req.action === 'rename') {
+        const choice = await vscode.window.showWarningMessage(
+          `Rename ${req.path} to ${req.target}?`,
+          { modal: true, detail: `Reason: ${req.reason}\nThe file moves unchanged. References to the old path are not updated.` },
+          'Rename',
+          ALWAYS_EDITS,
+        );
+        return decide(choice, 'Rename');
+      }
+
+      // Deletions are previewed as a diff against nothing, so the whole file
+      // being removed is visible before it goes.
       const key = `/${previewCounter++}/${req.path}`;
-      const proposed = preview.set(key, req.after);
+      const proposed = preview.set(key, req.action === 'delete' ? '' : req.after);
       const original =
-        req.action === 'update'
-          ? vscode.Uri.file(path.join(root, req.path))
-          : preview.set(`/${previewCounter++}/empty-${path.basename(req.path)}`, '');
+        req.action === 'create'
+          ? preview.set(`/${previewCounter++}/empty-${path.basename(req.path)}`, '')
+          : vscode.Uri.file(path.join(root, req.path));
 
       await vscode.commands.executeCommand(
         'vscode.diff',
@@ -73,23 +101,31 @@ export function createApprovals(root: string): Approvals {
         { preview: true },
       );
 
+      const verb = req.action === 'delete' ? 'Delete' : 'Apply';
       const choice = await vscode.window.showWarningMessage(
-        `Apply DAISY's change to ${req.path}?`,
+        req.action === 'delete' ? `Delete ${req.path}?` : `Apply DAISY's change to ${req.path}?`,
         { modal: true, detail: `Action: ${req.action}\nReason: ${req.reason}` },
-        'Apply',
+        verb,
+        ALWAYS_EDITS,
       );
-      return choice === 'Apply';
+      return decide(choice, verb);
     },
 
-    async approveCommand(command: string, reason: string): Promise<boolean> {
+    async approveCommand(command: string, reason: string): Promise<ApprovalDecision> {
       const choice = await vscode.window.showWarningMessage(
         `Run "${command}" in the workspace?`,
         { modal: true, detail: `Reason: ${reason}` },
         'Run',
+        ALWAYS_COMMANDS,
       );
-      return choice === 'Run';
+      return decide(choice, 'Run');
     },
   };
+}
+
+function decide(choice: string | undefined, affirmative: string): ApprovalDecision {
+  if (choice === ALWAYS_EDITS) return 'always';
+  return choice === affirmative ? 'once' : 'deny';
 }
 
 /* -------------------------------------------------------------- helpers */
@@ -129,6 +165,7 @@ export function registerCommands(
   context: vscode.ExtensionContext,
   provider: DaisyChatViewProvider,
   output: vscode.OutputChannel,
+  completions?: DaisyInlineCompletions,
 ): void {
   const ask = (prompt: string, mode: Mode) => provider.ask(prompt, mode);
 
@@ -137,7 +174,13 @@ export function registerCommands(
 
   context.subscriptions.push(
     vscode.workspace.registerTextDocumentContentProvider(PREVIEW_SCHEME, preview),
+    preview,
   );
+  if (typeof vscode.workspace.onDidCloseTextDocument === 'function') {
+    context.subscriptions.push(vscode.workspace.onDidCloseTextDocument((doc) => {
+      if (doc.uri.scheme === PREVIEW_SCHEME) preview.delete(doc.uri);
+    }));
+  }
 
   register('daisy.openChat', async () => {
     await vscode.commands.executeCommand('daisy.chatView.focus');
@@ -229,20 +272,27 @@ export function registerCommands(
       [
         { label: 'Coding model', description: 'code, edits, patches, tests', key: 'defaultCodingModel' },
         { label: 'Reasoning model', description: 'plans, debugging, explanations', key: 'defaultReasoningModel' },
+        { label: 'Completion model', description: 'inline ghost-text suggestions', key: 'completionModel' },
+        { label: 'Embedding model', description: 'semantic code index', key: 'embeddingModel' },
       ],
       { title: 'DAISY: Select Model', placeHolder: 'Which model do you want to change?' },
     );
     if (!target) return;
 
+    const names = models.data!.map((m) => m.name);
     const suggested = suggestModels(models.data!);
+    const embedding = suggestEmbeddingModel(names);
+    const completion = suggestCompletionModel(names);
     const describe = (name: string) => {
+      if (target.key === 'embeddingModel') return name === embedding ? 'suggested for embeddings' : '';
+      if (target.key === 'completionModel') return name === completion ? 'suggested for completions' : '';
       if (isWeakAtTools(name)) return 'reasoning-style — ignores tools, answers from memory';
       if (name === suggested.coding) return 'suggested for coding';
       if (name === suggested.reasoning) return 'suggested for reasoning';
       return '';
     };
     const pick = await vscode.window.showQuickPick(
-      models.data!.map((m) => ({ label: m.name, description: describe(m.name) })),
+      names.map((name) => ({ label: name, description: describe(name) })),
       { title: `DAISY: ${target.label}`, placeHolder: 'Choose an installed Ollama model' },
     );
     if (!pick) return;
@@ -251,6 +301,7 @@ export function registerCommands(
       .getConfiguration('daisy')
       .update(target.key, pick.label, vscode.ConfigurationTarget.Workspace);
     requireAgent()?.setConfig(readConfig());
+    completions?.refresh();
     provider.refreshStatus();
     vscode.window.showInformationMessage(`DAISY AI: ${target.label} set to ${pick.label}.`);
   });
@@ -279,4 +330,116 @@ export function registerCommands(
     vscode.window.showInformationMessage(`DAISY AI connected to ${client.host}. Models: ${names}`);
     provider.refreshStatus();
   });
+
+  /* ------------------------------------------------------ new commands */
+
+  register('daisy.undoLastChange', async () => {
+    const root = workspaceRoot();
+    if (!root) {
+      vscode.window.showErrorMessage('DAISY AI: open a folder or workspace first.');
+      return;
+    }
+    const journal = await readJournal(root);
+    if (journal.length === 0) {
+      vscode.window.showInformationMessage('DAISY AI has not changed anything in this workspace yet.');
+      return;
+    }
+    const last = journal[journal.length - 1];
+    const choice = await vscode.window.showWarningMessage(
+      `Undo: ${describeChange(last)}?`,
+      { modal: true, detail: `Reason it was made: ${last.reason}\nDAISY only undoes a change the file still matches.` },
+      'Undo',
+    );
+    if (choice !== 'Undo') return;
+
+    const result = await undoLast(root, 1);
+    if (!result.success) {
+      vscode.window.showWarningMessage(`DAISY AI: ${result.error}`);
+      return;
+    }
+    requireAgent()?.invalidateProject();
+    vscode.window.showInformationMessage(`DAISY AI: ${result.data!.join('; ')}`);
+  });
+
+  register('daisy.buildIndex', async () => {
+    const root = workspaceRoot();
+    if (!root) {
+      vscode.window.showErrorMessage('DAISY AI: open a folder or workspace first.');
+      return;
+    }
+    const config = readConfig();
+    let embeddingModel = config.embeddingModel;
+    if (!embeddingModel) {
+      const client = new OllamaClient(config.ollamaHost);
+      const models = await client.listModels();
+      const detected = models.success ? suggestEmbeddingModel(models.data!.map((m) => m.name)) : '';
+      if (detected) {
+        const choice = await vscode.window.showInformationMessage(
+          `Use ${detected} to add semantic search to the index?`,
+          'Yes',
+          'Lexical only',
+        );
+        if (choice === 'Yes') embeddingModel = detected;
+      }
+    }
+
+    await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: 'DAISY: building the code index', cancellable: true },
+      async (progress, token) => {
+        const controller = new AbortController();
+        token.onCancellationRequested(() => controller.abort());
+        const result = await buildIndex(root, {
+          host: config.ollamaHost,
+          embeddingModel: embeddingModel || undefined,
+          signal: controller.signal,
+          onProgress: (p) => progress.report({ message: `${p.phase} ${p.done}/${p.total}` }),
+        });
+        if (!result.success) {
+          vscode.window.showWarningMessage(`DAISY AI: ${result.error}`);
+          return;
+        }
+        requireAgent()?.invalidateProject();
+        const vectors = result.data!.files.filter((f) => f.vector?.length).length;
+        vscode.window.showInformationMessage(
+          `DAISY AI indexed ${result.data!.files.length} file(s)${vectors ? `, ${vectors} with embeddings` : ''}.`,
+        );
+        provider.refreshStatus();
+      },
+    );
+  });
+
+  register('daisy.indexStatus', async () => {
+    const root = workspaceRoot();
+    if (!root) return;
+    const info = await indexAge(root);
+    vscode.window.showInformationMessage(
+      info
+        ? `DAISY index: ${info.files} file(s)${info.semantic ? ', semantic' : ', lexical'}, built ${new Date(info.builtAt).toLocaleString()}.`
+        : 'DAISY has no code index for this workspace yet. Run "DAISY: Build Code Index".',
+    );
+  });
+
+  register('daisy.toggleInlineCompletions', async () => {
+    await completions?.toggle();
+    provider.refreshStatus();
+  });
+
+  register('daisy.clearConversation', async () => {
+    const root = workspaceRoot();
+    if (!root) return;
+    requireAgent()?.clearHistory();
+    await clearSession(root);
+    provider.clearLog();
+    vscode.window.showInformationMessage('DAISY AI: conversation cleared.');
+  });
+}
+
+async function sameFilePath(left: string, right: string): Promise<boolean> {
+  const canonical = async (value: string) => {
+    const resolved = await fs.realpath(value).catch(() => path.resolve(value));
+    const normal = path.normalize(resolved);
+    return process.platform === 'win32' ? normal.toLowerCase() : normal;
+  };
+  const [a, b] = await Promise.all([canonical(left), canonical(right)]);
+  return a === b;
 }

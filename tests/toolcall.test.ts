@@ -105,4 +105,18 @@ describe('context fitting', () => {
     const chars = fitted.messages.reduce((n, m) => n + m.content.length, 0);
     expect(chars).toBeLessThan(8192 * 3.2);
   });
+
+  it('bounds an oversized initial user prompt without dropping the system rules', () => {
+    const messages = [
+      { role: 'system', content: 'RULES-BEGIN\n' + 's'.repeat(30_000) + '\nRULES-END' },
+      { role: 'user', content: 'REQUEST-BEGIN\n' + 'u'.repeat(100_000) + '\nREQUEST-END' },
+    ];
+    const fitted = fitToContext(messages, 4096);
+    const chars = fitted.messages.reduce((n, m) => n + m.content.length, 0);
+    expect(chars).toBeLessThanOrEqual((4096 - 1024) * 3.2);
+    expect(fitted.messages[0].content).toContain('RULES-BEGIN');
+    expect(fitted.messages[0].content).toContain('RULES-END');
+    expect(fitted.messages.at(-1)?.content).toContain('REQUEST-BEGIN');
+    expect(fitted.messages.at(-1)?.content).toContain('REQUEST-END');
+  });
 });

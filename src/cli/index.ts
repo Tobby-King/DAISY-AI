@@ -3,20 +3,26 @@ import { Command } from 'commander';
 import inquirer from 'inquirer';
 import chalk from 'chalk';
 import * as path from 'path';
-import { Agent } from '../core/agent';
+import { Agent, describeSummary } from '../core/agent';
+import { buildIndex, clearIndex, indexAge, suggestEmbeddingModel } from '../core/codeIndex';
 import { detectProject } from '../core/context';
 import { checkpointWarning, describeStatus, gitDiff, gitStatus } from '../core/git';
+import { describeChange, readJournal, undoLast } from '../core/history';
 import { isWeakAtTools, OllamaClient, resolveHost, suggestModels } from '../core/ollama';
 import { isSafeCommand } from '../core/permissions';
+import { clearSession } from '../core/session';
+import { formatDuration } from '../core/steps';
 import { previewEdit } from '../core/tools';
 import {
   AgentEvents,
+  ApprovalDecision,
   Approvals,
   DaisyConfig,
   DEFAULT_CONFIG,
   EditRequest,
   Mode,
-  ToolCall,
+  RunSummary,
+  StepEvent,
 } from '../core/types';
 
 const workspaceRoot = process.cwd();
@@ -30,6 +36,8 @@ function loadConfig(): DaisyConfig {
     maxToolActions: Number(process.env.DAISY_MAX_TOOL_ACTIONS ?? DEFAULT_CONFIG.maxToolActions),
     contextTokens: Number(process.env.DAISY_CONTEXT_TOKENS ?? DEFAULT_CONFIG.contextTokens),
     keepAlive: process.env.DAISY_KEEP_ALIVE || DEFAULT_CONFIG.keepAlive,
+    useCodeIndex: process.env.DAISY_NO_INDEX ? false : true,
+    embeddingModel: process.env.DAISY_EMBEDDING_MODEL ?? '',
   };
 }
 
@@ -47,32 +55,69 @@ function colourDiff(diff: string): string {
     .join('\n');
 }
 
+/** Yes / no / always, so a long build run need not be babysat. */
+async function askApproval(message: string, alwaysLabel: string): Promise<ApprovalDecision> {
+  const { choice } = await inquirer.prompt<{ choice: ApprovalDecision }>([
+    {
+      type: 'list',
+      name: 'choice',
+      message,
+      default: 'deny',
+      choices: [
+        { name: 'No, skip this', value: 'deny' },
+        { name: 'Yes, once', value: 'once' },
+        { name: alwaysLabel, value: 'always' },
+      ],
+    },
+  ]);
+  return choice;
+}
+
 const cliApprovals: Approvals = {
   async approveEdit(req: EditRequest) {
     const [header, ...rest] = previewEdit(req).split('\n\n');
     console.log('\n' + chalk.bold(header));
     console.log(colourDiff(rest.join('\n\n')));
-    const { yes } = await inquirer.prompt<{ yes: boolean }>([
-      { type: 'confirm', name: 'yes', message: 'Approve this change?', default: false },
-    ]);
-    return yes;
+    return askApproval(`Apply this ${req.action}?`, 'Yes, and every change for the rest of this session');
   },
   async approveCommand(command: string, reason: string) {
     console.log('\n' + chalk.bold(`Command: ${command}`));
     console.log(chalk.dim(`Reason: ${reason}${isSafeCommand(command) ? ' (recognised validation command)' : ''}`));
-    const { yes } = await inquirer.prompt<{ yes: boolean }>([
-      { type: 'confirm', name: 'yes', message: 'Run this command?', default: false },
-    ]);
-    return yes;
+    return askApproval('Run this command?', 'Yes, and every command for the rest of this session');
   },
 };
 
 /* --------------------------------------------------------------- output */
 
+const STATUS_MARK: Record<string, string> = {
+  running: '▸',
+  done: '✓',
+  failed: '✗',
+  skipped: '–',
+};
+
+/**
+ * Renders the run as a numbered activity list: the title as each step starts,
+ * the outcome and duration as it finishes.
+ */
+function renderStep(step: StepEvent): void {
+  // The closing "Completed" block already reports the summary.
+  if (step.kind === 'summary') return;
+  if (step.status === 'running') {
+    const detail = step.detail ? chalk.dim(` — ${step.detail}`) : '';
+    console.log(`\n${chalk.cyan(`${STATUS_MARK.running} ${step.id}.`)} ${chalk.bold(step.title)}${detail}`);
+    return;
+  }
+
+  const mark = step.status === 'failed' ? chalk.red(STATUS_MARK.failed) : chalk.green(STATUS_MARK[step.status] ?? '✓');
+  const body = step.result ? ` ${step.status === 'failed' ? chalk.red(step.result) : chalk.dim(step.result)}` : '';
+  const took = step.ms !== undefined && step.ms > 400 ? chalk.dim(` · ${formatDuration(step.ms)}`) : '';
+  console.log(`  ${mark}${body}${took}`);
+}
+
 function makeEvents(): AgentEvents {
   let streaming = false;
-  checks = [];
-  const events: AgentEvents = {
+  return {
     onToken(token) {
       if (!streaming) {
         process.stdout.write(chalk.magenta('\nDaisy: '));
@@ -81,53 +126,42 @@ function makeEvents(): AgentEvents {
       process.stdout.write(token);
     },
     onNotice(text) {
+      // Step lines already report tool progress; notices are the exceptions.
+      if (/^Read \d+ relevant file/.test(text)) return;
       console.log(chalk.yellow(`\n! ${text}`));
       streaming = false;
     },
-    onToolStart(call: ToolCall) {
-      const detail =
-        (call.args.path as string) ||
-        (call.args.query as string) ||
-        (call.args.command as string) ||
-        (call.args.glob as string) ||
-        '';
-      console.log(chalk.cyan(`\n· ${call.tool}${detail ? ` ${detail}` : ''}`));
+    onStep(step) {
+      // A streamed answer ends without a newline; without one the step's own
+      // outcome would be printed onto the end of the model's last sentence.
+      if (streaming) process.stdout.write('\n');
       streaming = false;
-    },
-    onToolEnd(call, result) {
-      if (call.tool === 'run_command') {
-        checks.push({ command: String(call.args.command ?? ''), passed: result.success });
-        if (result.success) console.log(chalk.dim(String(result.data ?? '')));
-      }
-      if (!result.success) console.log(chalk.red(`  ${result.error}`));
+      renderStep(step);
     },
   };
-  return events;
 }
 
-/** Commands run during the current request, reported in the summary. */
-let checks: Array<{ command: string; passed: boolean }> = [];
+async function reportCompletion(agent: Agent, summary: RunSummary): Promise<void> {
+  console.log('\n' + chalk.bold.green('Completed') + chalk.dim(` · ${describeSummary(summary)} · ${formatDuration(summary.ms)}`));
 
-async function reportCompletion(agent: Agent, changedFiles: string[]): Promise<void> {
-  if (changedFiles.length === 0 && checks.length === 0) return;
-  console.log('\n' + chalk.bold.green('Completed'));
-
-  if (changedFiles.length) {
+  if (summary.changedFiles.length) {
     console.log('\nChanged files:');
-    for (const file of changedFiles) console.log(`- ${path.relative(workspaceRoot, file)}`);
+    for (const file of summary.changedFiles) console.log(`- ${path.relative(workspaceRoot, file)}`);
     agent.invalidateProject();
   }
 
-  if (checks.length) {
+  if (summary.commands.length) {
     console.log('\nChecks:');
-    for (const check of checks) {
+    for (const check of summary.commands) {
       console.log(`- ${check.command}: ${check.passed ? chalk.green('passed') : chalk.red('failed')}`);
     }
   }
 
-  const status = await gitStatus(workspaceRoot);
-  if (status.success && status.data?.isRepo) {
-    console.log(chalk.dim('\nReview the Git diff before committing (daisy diff).'));
+  if (summary.changedFiles.length) {
+    const status = await gitStatus(workspaceRoot);
+    if (status.success && status.data?.isRepo) {
+      console.log(chalk.dim('\nReview the Git diff before committing (daisy diff). Undo with "daisy undo".'));
+    }
   }
 }
 
@@ -138,9 +172,9 @@ async function warnIfDirty(): Promise<void> {
 
 /* --------------------------------------------------------- shared setup */
 
-async function buildAgent(mode: Mode): Promise<Agent | null> {
+async function buildAgent(mode: Mode, modelOverride?: string, persistSession = true): Promise<Agent | null> {
   const config = loadConfig();
-  const agent = new Agent({ workspaceRoot, config, approvals: cliApprovals, mode });
+  const agent = new Agent({ workspaceRoot, config, approvals: cliApprovals, mode, persistSession });
 
   if (!(await agent.ollama.isRunning())) {
     console.error(chalk.red(`Cannot reach Ollama at ${agent.ollama.host}.`));
@@ -156,22 +190,37 @@ async function buildAgent(mode: Mode): Promise<Agent | null> {
   const suggested = suggestModels(models.data!);
   agent.setConfig({
     ...config,
-    codingModel: config.codingModel || suggested.coding,
-    reasoningModel: config.reasoningModel || suggested.reasoning,
+    codingModel: modelOverride || config.codingModel || suggested.coding,
+    reasoningModel: modelOverride || config.reasoningModel || suggested.reasoning,
   });
   return agent;
 }
 
-async function runOnce(mode: Mode, prompt: string): Promise<void> {
-  const agent = await buildAgent(mode);
-  if (!agent) process.exitCode = 1;
-  if (!agent) return;
+interface RunFlags {
+  model?: string;
+  mode?: string;
+}
+
+function resolveMode(fallback: Mode, flag?: string): Mode {
+  if (flag === 'plan' || flag === 'build') return flag;
+  return fallback;
+}
+
+async function runOnce(defaultMode: Mode, prompt: string, flags: RunFlags = {}): Promise<void> {
+  const mode = resolveMode(defaultMode, flags.mode);
+  // A one-shot command is self-contained: it neither inherits nor overwrites
+  // the conversation an interactive session is keeping.
+  const agent = await buildAgent(mode, flags.model, false);
+  if (!agent) {
+    process.exitCode = 1;
+    return;
+  }
   if (mode === 'build') await warnIfDirty();
 
   try {
-    const result = await agent.run(prompt, { mode }, makeEvents());
+    const result = await agent.run(prompt, { mode, model: flags.model }, makeEvents());
     if (result.text) console.log('\n');
-    await reportCompletion(agent, result.changedFiles);
+    await reportCompletion(agent, result.summary);
   } catch (err) {
     console.error(chalk.red(`\n${(err as Error).message}`));
     process.exitCode = 1;
@@ -183,12 +232,18 @@ async function runOnce(mode: Mode, prompt: string): Promise<void> {
 async function header(agent: Agent, mode: Mode): Promise<void> {
   const project = await detectProject(workspaceRoot);
   const model = await agent.resolveModel(mode).catch(() => 'unavailable');
+  const index = await indexAge(workspaceRoot);
+  const restored = await agent.restoreSession();
   console.log(chalk.bold.magenta('\nDAISY AI'));
   console.log(chalk.dim('Local coding assistant powered by Ollama\n'));
   console.log(`Workspace:  ${workspaceRoot}`);
   console.log(`Mode:       ${mode === 'plan' ? 'Plan' : 'Build'}`);
   console.log(`Model:      ${model}`);
   console.log(`Git status: ${project.git}`);
+  console.log(
+    `Index:      ${index ? `${index.files} file(s)${index.semantic ? ', semantic' : ''}` : 'not built (run /index)'}`,
+  );
+  if (restored) console.log(chalk.dim(`Restored ${restored} message(s) from your last session. /clear forgets them.`));
   console.log(chalk.dim('\nType /help for commands, /exit to quit.\n'));
 }
 
@@ -229,6 +284,69 @@ async function askInput(message: string): Promise<string> {
   return answer.input ?? '';
 }
 
+async function runIndex(embeddingModel?: string): Promise<void> {
+  const config = loadConfig();
+  const model = embeddingModel ?? config.embeddingModel;
+  console.log(chalk.bold('\nBuilding the code index…'));
+  let lastPhase = '';
+  const result = await buildIndex(workspaceRoot, {
+    host: config.ollamaHost,
+    embeddingModel: model || undefined,
+    onProgress: (progress) => {
+      if (progress.phase !== lastPhase) {
+        lastPhase = progress.phase;
+        console.log(chalk.dim(`  ${progress.phase}…`));
+      }
+      if (progress.done % 200 === 0 || progress.done === progress.total) {
+        console.log(chalk.dim(`  ${progress.phase} ${progress.done}/${progress.total}`));
+      }
+    },
+  });
+  if (!result.success) {
+    console.error(chalk.red(result.error!));
+    process.exitCode = 1;
+    return;
+  }
+  const vectors = result.data!.files.filter((f) => f.vector?.length).length;
+  console.log(
+    chalk.green(
+      `Indexed ${result.data!.files.length} file(s)` + (vectors ? `, ${vectors} with embeddings from ${model}.` : '.'),
+    ),
+  );
+  if (!model) {
+    console.log(
+      chalk.dim(
+        'For semantic search, pull an embedding model and re-run:\n' +
+          '  ollama pull nomic-embed-text && daisy index --embed nomic-embed-text',
+      ),
+    );
+  }
+}
+
+async function runUndo(count: number): Promise<void> {
+  const journal = await readJournal(workspaceRoot);
+  if (journal.length === 0) {
+    console.log(chalk.yellow('DAISY has not changed anything in this workspace yet.'));
+    return;
+  }
+  const next = journal.slice(-count).reverse();
+  console.log(chalk.bold('\nAbout to undo:'));
+  for (const record of next) console.log(`- ${describeChange(record)} (${record.reason})`);
+
+  const { yes } = await inquirer.prompt<{ yes: boolean }>([
+    { type: 'confirm', name: 'yes', message: `Undo ${next.length} change(s)?`, default: false },
+  ]);
+  if (!yes) return;
+
+  const result = await undoLast(workspaceRoot, count);
+  if (!result.success) {
+    console.error(chalk.red(result.error!));
+    process.exitCode = 1;
+    return;
+  }
+  for (const line of result.data!) console.log(chalk.green(`✓ ${line}`));
+}
+
 async function interactive(): Promise<void> {
   let mode: Mode = 'plan';
   const agent = await buildAgent(mode);
@@ -253,9 +371,11 @@ async function interactive(): Promise<void> {
             [
               '/mode plan|build   switch agent mode',
               '/model             choose the model for the current mode',
-              '/status            project and Git status',
+              '/status            project, index and Git status',
               '/diff              show the Git diff',
-              '/clear             clear conversation history',
+              '/index [model]     build the code index, optionally with an embedding model',
+              '/undo [n]          undo DAISY\'s last n changes (default 1)',
+              '/clear             clear conversation history, here and on disk',
               '/exit              quit',
             ].join('\n'),
           );
@@ -277,7 +397,11 @@ async function interactive(): Promise<void> {
         case 'status': {
           agent.invalidateProject();
           const project = await detectProject(workspaceRoot);
-          console.log(`Workspace: ${workspaceRoot}\nType: ${project.kind}\nGit: ${project.git}`);
+          const index = await indexAge(workspaceRoot);
+          console.log(
+            `Workspace: ${workspaceRoot}\nType: ${project.kind}\nGit: ${project.git}\n` +
+              `Index: ${index ? `${index.files} file(s)${index.semantic ? ', semantic' : ''}` : 'not built'}`,
+          );
           break;
         }
         case 'diff': {
@@ -285,8 +409,17 @@ async function interactive(): Promise<void> {
           console.log(diff.success ? colourDiff(diff.data!) : chalk.red(diff.error!));
           break;
         }
+        case 'index':
+          await runIndex(rest[0]);
+          agent.invalidateProject();
+          break;
+        case 'undo':
+          await runUndo(Math.max(1, Number(rest[0]) || 1));
+          agent.invalidateProject();
+          break;
         case 'clear':
           agent.clearHistory();
+          await clearSession(workspaceRoot);
           console.log(chalk.green('History cleared.'));
           break;
         default:
@@ -299,7 +432,7 @@ async function interactive(): Promise<void> {
     try {
       const result = await agent.run(prompt, { mode }, makeEvents());
       console.log('\n');
-      await reportCompletion(agent, result.changedFiles);
+      await reportCompletion(agent, result.summary);
     } catch (err) {
       console.error(chalk.red(`${(err as Error).message}`));
     }
@@ -318,17 +451,51 @@ program
 program
   .command('ask <prompt>')
   .description('Ask a read-only question about this project')
-  .action((prompt: string) => runOnce('plan', prompt));
+  .option('-m, --model <name>', 'Ollama model to use for this run')
+  .action((prompt: string, flags: RunFlags) => runOnce('plan', prompt, flags));
 
 program
   .command('plan <prompt>')
   .description('Create an implementation plan without changing files')
-  .action((prompt: string) => runOnce('plan', prompt));
+  .option('-m, --model <name>', 'Ollama model to use for this run')
+  .action((prompt: string, flags: RunFlags) => runOnce('plan', prompt, flags));
 
 program
   .command('run <prompt>')
-  .description('Make changes (every edit and command requires approval)')
-  .action((prompt: string) => runOnce('build', prompt));
+  .description('Make changes (every edit, command and commit requires approval)')
+  .option('-m, --model <name>', 'Ollama model to use for this run')
+  .option('--mode <mode>', 'plan or build (default: build)')
+  .action((prompt: string, flags: RunFlags) => runOnce('build', prompt, flags));
+
+program
+  .command('undo')
+  .argument('[count]', 'how many changes to undo', '1')
+  .description("Undo DAISY's most recent file changes")
+  .action(async (count: string) => {
+    await runUndo(Math.max(1, Number(count) || 1));
+  });
+
+program
+  .command('index')
+  .description('Build the code index used for retrieval and find_symbol')
+  .option('--embed <model>', 'embedding model for semantic search, e.g. nomic-embed-text')
+  .option('--auto-embed', 'use an installed embedding model if there is one')
+  .option('--clear', 'delete the index instead of building it')
+  .action(async (flags: { embed?: string; autoEmbed?: boolean; clear?: boolean }) => {
+    if (flags.clear) {
+      await clearIndex(workspaceRoot);
+      console.log(chalk.green('Index deleted.'));
+      return;
+    }
+    let model = flags.embed;
+    if (!model && flags.autoEmbed) {
+      const client = new OllamaClient(loadConfig().ollamaHost);
+      const models = await client.listModels();
+      model = models.success ? suggestEmbeddingModel(models.data!.map((m) => m.name)) : '';
+      if (model) console.log(chalk.dim(`Using embedding model ${model}.`));
+    }
+    await runIndex(model);
+  });
 
 program
   .command('models')
@@ -347,11 +514,13 @@ program
       return;
     }
     const suggested = suggestModels(models.data!);
+    const embedding = suggestEmbeddingModel(models.data!.map((m) => m.name));
     console.log(chalk.bold(`Models installed on ${client.host}:\n`));
     for (const m of models.data!) {
       const tags = [
         m.name === suggested.coding ? chalk.green('coding') : '',
         m.name === suggested.reasoning ? chalk.blue('reasoning') : '',
+        m.name === embedding ? chalk.magenta('embedding') : '',
       ]
         .filter(Boolean)
         .join(' ');
@@ -362,11 +531,13 @@ program
 
 program
   .command('status')
-  .description('Show workspace, Ollama and Git status')
+  .description('Show workspace, Ollama, index and Git status')
   .action(async () => {
     const project = await detectProject(workspaceRoot);
     const client = new OllamaClient();
     const running = await client.isRunning();
+    const index = await indexAge(workspaceRoot);
+    const journal = await readJournal(workspaceRoot);
     console.log(chalk.bold.magenta('DAISY AI status\n'));
     console.log(`Workspace: ${project.root}`);
     console.log(`Project:   ${project.name} (${project.kind})`);
@@ -376,6 +547,8 @@ program
       console.log(`Models:    ${models.success ? models.data!.map((m) => m.name).join(', ') : models.error}`);
     }
     console.log(`Git:       ${project.git}`);
+    console.log(`Index:     ${index ? `${index.files} file(s)${index.semantic ? ', semantic' : ''}` : 'not built (daisy index)'}`);
+    console.log(`Undo:      ${journal.length ? `${journal.length} change(s) recorded` : 'nothing to undo'}`);
   });
 
 program

@@ -152,7 +152,7 @@ export async function validateWorkspaceRealPath(
   return fail('Access denied: no valid workspace parent was found.');
 }
 
-/** Commands that are never run, regardless of approval. */
+/** Direct dangerous command forms rejected in addition to approval. */
 const BLOCKED_COMMAND_PATTERNS: Array<{ re: RegExp; why: string }> = [
   { re: /\bsudo\b/, why: 'elevated privileges are not allowed' },
   { re: /\brm\b[^\n]*(?:-[a-zA-Z]*[rf]|--recursive|--force)\b/, why: 'recursive or forced deletion is not allowed' },
@@ -189,7 +189,7 @@ export function isSafeCommand(command: string): boolean {
 }
 
 /**
- * Validates a shell command. Returns the trimmed command when it is allowed
+ * Validates a direct-process command. Returns the trimmed command when it is allowed
  * to be *proposed*; the user must still approve it before it runs.
  */
 export function checkCommand(command: string): ToolResult<string> {
@@ -211,7 +211,14 @@ export function checkCommand(command: string): ToolResult<string> {
   return ok(trimmed);
 }
 
-const MUTATING_TOOLS: ToolName[] = ['write_file', 'apply_patch', 'run_command'];
+const MUTATING_TOOLS: ToolName[] = [
+  'write_file',
+  'apply_patch',
+  'delete_file',
+  'rename_file',
+  'run_command',
+  'git_commit',
+];
 
 export function isMutatingTool(tool: ToolName): boolean {
   return MUTATING_TOOLS.includes(tool);

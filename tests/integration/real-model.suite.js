@@ -91,6 +91,12 @@ async function main() {
   const status = lastPost(wv.posted, 'status');
   console.log(`real Ollama: connected=${status.connected} models=${status.models.join(', ')}`);
   console.log(`auto-selected model: ${status.model}\n`);
+  if (!status.connected) {
+    throw new Error('real Ollama is not reachable at http://localhost:11434; start Ollama before running test:real');
+  }
+  if (!status.models.length || !status.model) {
+    throw new Error('real Ollama has no compatible local model; pull a tool-capable coding model before running test:real');
+  }
 
   await test('plan mode answers a real question with prose', async () => {
     wv.posted.length = 0;

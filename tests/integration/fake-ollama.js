@@ -17,6 +17,9 @@ function createFakeOllama() {
     tagsFail: false,
     chatStatus: 200,
     tokenDelayMs: 0,
+    completion: '',                   // canned /api/generate response
+    completions: [],                  // {model, prompt, suffix} received
+    embedRequests: [],                // {model, input}
   };
 
   const server = http.createServer((req, res) => {
@@ -60,6 +63,53 @@ function createFakeOllama() {
           res.write(JSON.stringify({ message: { content: '' }, done: true }) + '\n');
           res.end();
         }
+      });
+      return;
+    }
+
+    // Inline suggestions: one non-streaming completion, with FIM `suffix`.
+    if (req.url === '/api/generate' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        let parsed = {};
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          parsed = { unparsed: body };
+        }
+        state.completions.push(parsed);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ response: state.completion, done: true }));
+      });
+      return;
+    }
+
+    // Embeddings: a deterministic vector per input, so semantic ranking is
+    // exercised without shipping a model.
+    if (req.url === '/api/embed' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        let parsed = { input: [] };
+        try {
+          parsed = JSON.parse(body);
+        } catch {
+          /* recorded as-is below */
+        }
+        state.embedRequests.push(parsed);
+        const inputs = Array.isArray(parsed.input) ? parsed.input : [parsed.input];
+        const embeddings = inputs.map((text) => {
+          const value = String(text);
+          // Three crude features are enough to make similarity meaningful.
+          return [
+            (value.match(/login/gi) || []).length,
+            (value.match(/number|math|add/gi) || []).length,
+            value.length / 1000,
+          ];
+        });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ embeddings }));
       });
       return;
     }

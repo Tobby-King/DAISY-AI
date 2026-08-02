@@ -1,0 +1,14 @@
+# npm ships dist/ + media/ + docs. vsce cannot combine a "files" allowlist with
+# .vscodeignore, so the npm side is expressed here instead.
+src/
+tests/
+.vscode/
+.github/
+coverage/
+media/daisy.svg
+*.vsix
+*.ts
+*.mts
+*.map
+tsconfig.json
+.vscodeignore

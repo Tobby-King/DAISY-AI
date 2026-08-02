@@ -101,6 +101,31 @@ function makeEditor(root, relPath, startLine, endLine) {
   };
 }
 
+/** A minimal text document, enough for the inline completion provider. */
+function makeDocument(text, languageId = 'javascript') {
+  return {
+    uri: vscode.Uri.file('/tmp/daisy-doc.js'),
+    languageId,
+    getText: () => text,
+    offsetAt: (position) => {
+      const lines = text.split('\n');
+      let offset = 0;
+      for (let i = 0; i < position.line && i < lines.length; i++) offset += lines[i].length + 1;
+      return offset + position.character;
+    },
+  };
+}
+
+/** A cancellation token, optionally already cancelled. */
+function cancellation(cancelled = false) {
+  return {
+    isCancellationRequested: cancelled,
+    onCancellationRequested() {
+      return { dispose() {} };
+    },
+  };
+}
+
 /** Captures everything the extension posts to the webview. */
 function makeWebviewView() {
   const posted = [];
@@ -147,6 +172,10 @@ async function main() {
   const ollama = createFakeOllama();
   const host = await ollama.listen();
   process.env.OLLAMA_HOST = host; // resolveHost() prefers the env var
+  // Sessions, undo journals and the index must never touch the real home
+  // directory — or the workspace under test.
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'daisy-state-'));
+  process.env.DAISY_STATE_DIR = stateDir;
   console.log(`fake Ollama listening on ${host}\n`);
 
   const extension = require(path.join(PROJECT, 'dist/extension/extension.js'));
@@ -162,11 +191,13 @@ async function main() {
     extension.activate(context);
   });
 
-  await test('registers all 10 contributed commands', () => {
+  await test('registers every contributed command', () => {
     const expected = [
       'daisy.openChat', 'daisy.explainSelection', 'daisy.fixSelection',
       'daisy.refactorSelection', 'daisy.generateTests', 'daisy.explainFile',
       'daisy.planChange', 'daisy.showGitDiff', 'daisy.selectModel', 'daisy.checkOllama',
+      'daisy.undoLastChange', 'daisy.buildIndex', 'daisy.indexStatus',
+      'daisy.toggleInlineCompletions', 'daisy.clearConversation',
     ];
     const missing = expected.filter((id) => !hooks.commands.has(id));
     assert.deepStrictEqual(missing, [], `missing: ${missing.join(', ')}`);
@@ -243,7 +274,7 @@ async function main() {
     assert.deepStrictEqual(busy, [true, false], 'busy must toggle on then off');
   });
 
-  await test('a tool call surfaces a tool line in the transcript', async () => {
+  await test('a tool call surfaces a step in the transcript', async () => {
     wv.posted.length = 0;
     ollama.state.script = [
       fence({ tool: 'read_file', args: { path: 'src/math.js' } }),
@@ -251,8 +282,15 @@ async function main() {
     ];
     await wv.send({ type: 'ask', text: 'Check src/math.js for bugs' });
     await waitFor(() => lastPost(wv.posted, 'end'));
-    const tools = wv.posted.filter((m) => m.type === 'tool').map((m) => m.text);
-    assert.ok(tools.some((t) => t.startsWith('read_file')), `no read_file tool line, got: ${tools}`);
+
+    const steps = wv.posted.filter((m) => m.type === 'step').map((m) => m.step);
+    assert.ok(steps.length > 3, `expected a narrated run, got ${steps.length} step(s)`);
+    const read = steps.filter((s) => /^Read src\/math\.js$/.test(s.title));
+    assert.ok(read.length >= 2, `no read_file step, got: ${steps.map((s) => s.title)}`);
+    assert.strictEqual(read[0].status, 'running', 'a step must be announced before it runs');
+    assert.strictEqual(read[read.length - 1].status, 'done', 'a finished step must report its outcome');
+    assert.ok(read[read.length - 1].result, 'a finished step must carry a result line');
+    assert.ok(steps.some((s) => s.kind === 'summary'), 'the run must end with a summary step');
     assert.ok(hooks.outputLines.some((l) => l.startsWith('tool read_file')), 'output channel not written');
   });
 
@@ -566,6 +604,181 @@ async function main() {
     await waitFor(() => lastPost(wv.posted, 'end'));
     assert.strictEqual(hooks.terminalWrites.length, writesBefore, 'a declined command was executed');
     await wv.send({ type: 'mode', mode: 'plan' });
+  });
+
+  /* ============================================ delete, rename and commit */
+  group('Destructive tools');
+
+  await test('a delete is previewed against an empty pane and needs approval', async () => {
+    fs.writeFileSync(path.join(root, 'src', 'stale.js'), 'module.exports = 1;\n');
+    hooks.diffCalls.length = 0;
+    hooks.answers.message.push('Delete');
+    ollama.state.script = [
+      fence({ tool: 'delete_file', args: { path: 'src/stale.js', reason: 'no longer imported' } }),
+      'Removed the unused file.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'mode', mode: 'build' });
+    await wv.send({ type: 'ask', text: 'Delete src/stale.js' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+
+    const call = hooks.diffCalls[hooks.diffCalls.length - 1];
+    assert.ok(/stale\.js \(delete\)/.test(call.title), `unexpected diff title: ${call && call.title}`);
+    const proposed = hooks.contentProviders.get('daisy-preview').provideTextDocumentContent(call.right);
+    assert.strictEqual(proposed, '', 'the right pane of a delete must be empty');
+    assert.strictEqual(fs.existsSync(path.join(root, 'src', 'stale.js')), false, 'the file was not deleted');
+  });
+
+  await test('the deletion can be undone from the command palette', async () => {
+    hooks.answers.message.push('Undo');
+    await vscode.commands.executeCommand('daisy.undoLastChange');
+    assert.strictEqual(fs.existsSync(path.join(root, 'src', 'stale.js')), true, 'undo did not restore the file');
+    assert.strictEqual(fs.readFileSync(path.join(root, 'src', 'stale.js'), 'utf8'), 'module.exports = 1;\n');
+    fs.unlinkSync(path.join(root, 'src', 'stale.js'));
+  });
+
+  await test('declining a delete keeps the file', async () => {
+    fs.writeFileSync(path.join(root, 'src', 'keep.js'), 'keep me\n');
+    hooks.answers.message.push(undefined);
+    ollama.state.script = [
+      fence({ tool: 'delete_file', args: { path: 'src/keep.js', reason: 'tidy up' } }),
+      'Left it in place.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'Delete src/keep.js' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+    assert.strictEqual(fs.existsSync(path.join(root, 'src', 'keep.js')), true, 'a declined delete removed the file');
+  });
+
+  await test('a rename moves the file and is reversible', async () => {
+    hooks.answers.message.push('Rename');
+    ollama.state.script = [
+      fence({ tool: 'rename_file', args: { path: 'src/keep.js', target: 'src/kept.js', reason: 'clearer name' } }),
+      'Renamed it.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'Rename src/keep.js to src/kept.js' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+    assert.strictEqual(fs.existsSync(path.join(root, 'src', 'kept.js')), true, 'the rename did not happen');
+
+    hooks.answers.message.push('Undo');
+    await vscode.commands.executeCommand('daisy.undoLastChange');
+    assert.strictEqual(fs.existsSync(path.join(root, 'src', 'keep.js')), true, 'undo did not reverse the rename');
+    fs.unlinkSync(path.join(root, 'src', 'keep.js'));
+  });
+
+  await test('"Always in this session" stops DAISY asking again', async () => {
+    hooks.answers.message.push('Always in this session');
+    ollama.state.script = [
+      fence({ tool: 'write_file', args: { path: 'src/first.js', content: 'exports.a = 1;\n', reason: 'first' } }),
+      fence({ tool: 'write_file', args: { path: 'src/second.js', content: 'exports.b = 2;\n', reason: 'second' } }),
+      'Wrote both files.',
+    ];
+    const modalsBefore = hooks.messages.filter((m) => m.modal).length;
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'Create two modules' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+
+    const modalsAsked = hooks.messages.filter((m) => m.modal).length - modalsBefore;
+    assert.strictEqual(modalsAsked, 1, `expected one approval for two edits, got ${modalsAsked}`);
+    assert.ok(fs.existsSync(path.join(root, 'src', 'first.js')), 'the first file was not written');
+    assert.ok(fs.existsSync(path.join(root, 'src', 'second.js')), 'the second edit was not auto-approved');
+  });
+
+  await test('an "always" answer never reaches disk', () => {
+    const stateFiles = fs.existsSync(stateDir) ? fs.readdirSync(stateDir) : [];
+    const contents = stateFiles
+      .flatMap((dir) => {
+        const full = path.join(stateDir, dir);
+        return fs.statSync(full).isDirectory()
+          ? fs.readdirSync(full).map((f) => fs.readFileSync(path.join(full, f), 'utf8'))
+          : [fs.readFileSync(full, 'utf8')];
+      })
+      .join('');
+    assert.ok(!/alwaysEdits|alwaysCommands/.test(contents), 'a session approval was persisted');
+  });
+
+  /* ================================================== index and workspace */
+  group('Code index');
+
+  await test('Build Code Index indexes the workspace and reports it', async () => {
+    hooks.answers.message.push('Lexical only');
+    await vscode.commands.executeCommand('daisy.buildIndex');
+    const info = hooks.messages.filter((m) => m.kind === 'info').pop();
+    assert.ok(/indexed \d+ file/i.test(info.text), `unexpected index message: ${info && info.text}`);
+    assert.ok(hooks.progressRuns.length > 0, 'indexing should report progress');
+  });
+
+  await test('the index is written outside the workspace', () => {
+    const inside = fs.readdirSync(root);
+    assert.ok(!inside.some((f) => f.startsWith('.daisy')), `DAISY wrote state into the project: ${inside}`);
+    assert.ok(fs.existsSync(path.join(stateDir, 'index')), 'no index was cached in the state directory');
+  });
+
+  await test('Code Index Status reports what was built', async () => {
+    await vscode.commands.executeCommand('daisy.indexStatus');
+    const info = hooks.messages.filter((m) => m.kind === 'info').pop();
+    assert.ok(/DAISY index: \d+ file/.test(info.text), `unexpected status: ${info && info.text}`);
+  });
+
+  await test('find_symbol answers from the index', async () => {
+    ollama.state.script = [
+      fence({ tool: 'find_symbol', args: { name: 'average' } }),
+      'It is declared in src/math.js.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'Where is average declared?' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+    const resultRequest = ollama.state.requests[ollama.state.requests.length - 1];
+    assert.ok(
+      resultRequest.messages.some((m) => /src\/math\.js: average/.test(m.content)),
+      'the symbol location was not returned to the model',
+    );
+  });
+
+  /* ==================================================== inline completions */
+  group('Inline suggestions');
+
+  await test('the provider is registered but silent while switched off', async () => {
+    assert.strictEqual(hooks.inlineProviders.length, 1, 'no inline completion provider was registered');
+    const { provider } = hooks.inlineProviders[0];
+    const result = await provider.provideInlineCompletionItems(
+      makeDocument('const total ='),
+      { line: 0, character: 14 },
+      {},
+      cancellation(),
+    );
+    assert.strictEqual(result, undefined, 'suggestions were made while the feature is off');
+  });
+
+  await test('once enabled it returns a suggestion from the local model', async () => {
+    await vscode.commands.executeCommand('daisy.toggleInlineCompletions');
+    ollama.state.completion = ' numbers.reduce((a, b) => a + b, 0);';
+    const { provider } = hooks.inlineProviders[0];
+    const result = await provider.provideInlineCompletionItems(
+      makeDocument('const total ='),
+      { line: 0, character: 14 },
+      {},
+      cancellation(),
+    );
+    assert.ok(result && result.length === 1, 'no suggestion was produced');
+    assert.ok(/reduce/.test(result[0].insertText), `unexpected suggestion: ${result && result[0].insertText}`);
+    const sent = ollama.state.completions[ollama.state.completions.length - 1];
+    assert.ok(sent.prompt.includes('const total ='), 'the prefix was not sent');
+    assert.strictEqual(sent.stream, false, 'inline completions must not stream');
+  });
+
+  await test('a cancelled request produces nothing', async () => {
+    const { provider } = hooks.inlineProviders[0];
+    const token = cancellation(true);
+    const result = await provider.provideInlineCompletionItems(
+      makeDocument('const x ='),
+      { line: 0, character: 9 },
+      {},
+      token,
+    );
+    assert.strictEqual(result, undefined, 'a cancelled request still suggested something');
+    await vscode.commands.executeCommand('daisy.toggleInlineCompletions');
   });
 
   /* ====================================================== editor commands */

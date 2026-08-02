@@ -1,6 +1,15 @@
 .vscode/**
 src/**
 tests/**
+
+# dist/extension/extension.js is an esbuild bundle that already inlines the core
+# and the other extension modules, so shipping the tsc output beside it is dead
+# weight. dist/cli is the `daisy` command, irrelevant inside a VSIX.
+dist/core/**
+dist/cli/**
+dist/extension/commands.js
+dist/extension/chatViewProvider.js
+
 node_modules/.bin/**
 node_modules/**
 **/*.ts
@@ -70,3 +79,5 @@ node_modules/undici-types/**
 node_modules/util-deprecate/**
 node_modules/wcwidth/**
 node_modules/wrap-ansi/**
+
+.npmignore

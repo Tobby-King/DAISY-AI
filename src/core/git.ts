@@ -1,9 +1,11 @@
 import { spawn } from 'child_process';
+import * as path from 'path';
 import { isBinaryPath, isIgnoredPath, isSecretPath } from './permissions';
 import { fail, ok, ToolResult } from './types';
 
 const MAX_GIT_OUTPUT = 2 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 15_000;
+const MAX_DIFF_FILES = 200;
 
 export interface GitSummary {
   isRepo: boolean;
@@ -15,13 +17,13 @@ export interface GitSummary {
 }
 
 function protectedPath(file: string): boolean {
-  return isSecretPath(file) || isIgnoredPath(file) || isBinaryPath(file);
+  return /[\x00-\x1f\x7f]/.test(file) || isSecretPath(file) || isIgnoredPath(file) || isBinaryPath(file);
 }
 
 async function runGit(root: string, args: string[], maxBytes = MAX_GIT_OUTPUT): Promise<ToolResult<string>> {
   return new Promise((resolve) => {
     const env: NodeJS.ProcessEnv = {
-      PATH: process.env.PATH,
+      PATH: safeExecutablePath(root),
       SystemRoot: process.env.SystemRoot,
       WINDIR: process.env.WINDIR,
       GIT_CONFIG_NOSYSTEM: '1',
@@ -66,6 +68,18 @@ async function runGit(root: string, args: string[], maxBytes = MAX_GIT_OUTPUT): 
       finish(ok(Buffer.concat(chunks).toString('utf8')));
     });
   });
+}
+
+function safeExecutablePath(root: string): string {
+  const resolvedRoot = path.resolve(root);
+  return (process.env.PATH || '')
+    .split(path.delimiter)
+    .filter((entry) => {
+      if (!entry || !path.isAbsolute(entry)) return false;
+      const relative = path.relative(resolvedRoot, path.resolve(entry));
+      return relative.startsWith('..') || path.isAbsolute(relative);
+    })
+    .join(path.delimiter);
 }
 
 function pathForNullDevice(): string {
@@ -127,6 +141,8 @@ export async function gitDiff(root: string, file?: string): Promise<ToolResult<s
       return ok(status.data!.hidden ? `No displayable changes (${status.data!.hidden} protected path(s) hidden).` : 'No changes.');
     }
   }
+  const omitted = Math.max(0, files.length - MAX_DIFF_FILES);
+  files = files.slice(0, MAX_DIFF_FILES);
   const base = ['diff', '--no-ext-diff', '--no-textconv'];
   const [tracked, staged] = await Promise.all([
     runGit(root, [...base, '--', ...files]),
@@ -137,7 +153,38 @@ export async function gitDiff(root: string, file?: string): Promise<ToolResult<s
   const parts: string[] = [];
   if (staged.data!.trim()) parts.push('# Staged\n' + staged.data!.trim());
   if (tracked.data!.trim()) parts.push('# Unstaged\n' + tracked.data!.trim());
+  if (omitted) parts.push(`# ${omitted} additional changed file(s) omitted by the safety limit.`);
   return ok(parts.length ? parts.join('\n\n') : 'No changes.');
+}
+
+/**
+ * Commits the given paths with the given message.
+ *
+ * Protected paths are never staged, the message is passed as a single argv
+ * element so it cannot inject arguments, and nothing is ever pushed. The
+ * commit is made with `--no-verify` left off, so the project's own hooks are
+ * skipped only because hooksPath is already redirected for every Git call.
+ */
+export async function gitCommit(root: string, message: string, files: string[]): Promise<ToolResult<string>> {
+  if (!(await isRepo(root))) return fail('This workspace is not a Git repository.');
+  const subject = message.trim();
+  if (!subject) return fail('A commit message is required.');
+
+  const staged = files.filter((file) => !protectedPath(file) && !file.startsWith('-'));
+  if (staged.length === 0) return fail('There is nothing DAISY is allowed to commit.');
+
+  const added = await runGit(root, ['add', '--', ...staged]);
+  if (!added.success) return fail(`Git add failed: ${added.error}`);
+
+  const committed = await runGit(root, ['commit', '-m', subject, '--', ...staged]);
+  if (!committed.success) return fail(`Git commit failed: ${committed.error}`);
+
+  const head = await runGit(root, ['rev-parse', '--short', 'HEAD'], 1024);
+  const hash = head.success ? head.data!.trim() : '';
+  return ok(
+    `Committed ${staged.length} file(s)${hash ? ` as ${hash}` : ''}: ${subject}\n` +
+      'Nothing was pushed — the commit is local.',
+  );
 }
 
 /**
