@@ -1108,6 +1108,47 @@ async function main() {
     assert.strictEqual(extension.getAgent().config.maxToolActions, 3, 'agent did not pick up the new config');
   });
 
+  await test('keeping a task list does not spend the tool-action budget', async () => {
+    // Regression: against qwen2.5-coder:7b a plan run spent five of its eight
+    // actions rewriting its own todo list and stopped having done no work.
+    await vscode.workspace.getConfiguration('daisy').update('maxToolActions', 2);
+    const todo = (task) => fence({ tool: 'todo_write', args: { items: [{ task, status: 'in_progress' }] } });
+    ollama.state.script = [
+      todo('Look at the maths'),
+      todo('Look at the maths, really'),
+      todo('Still looking'),
+      fence({ tool: 'read_file', args: { path: 'src/math.js' } }),
+      'The loop bound is off by one.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'What is wrong with average()?' });
+    await waitFor(() => lastPost(wv.posted, 'end'), 15000);
+
+    const titles = wv.posted.filter((m) => m.type === 'step').map((m) => m.step.title);
+    assert.ok(
+      titles.some((t) => /^Read src\/math\.js$/.test(t)),
+      `the real work never ran — steps were: ${titles.join(', ')}`,
+    );
+    const notices = wv.posted.filter((m) => m.type === 'notice').map((m) => m.text);
+    assert.ok(!notices.some((n) => /Reached the limit/.test(n)), 'todo writes still exhausted the budget');
+    await vscode.workspace.getConfiguration('daisy').update('maxToolActions', 8);
+  });
+
+  await test('a model that only writes notes still terminates', async () => {
+    await vscode.workspace.getConfiguration('daisy').update('maxToolActions', 2);
+    const todo = (n) => fence({ tool: 'todo_write', args: { items: [{ task: `Note ${n}`, status: 'pending' }] } });
+    ollama.state.script = Array.from({ length: 40 }, (_, i) => todo(i));
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'Plan the work' });
+    await waitFor(() => lastPost(wv.posted, 'end'), 20000);
+
+    const writes = wv.posted.filter((m) => m.type === 'step' && /^Todo write$/.test(m.step.title)).length;
+    // Two events per step (running, finished), so the free allowance plus the
+    // paid ones must still be a small, bounded number.
+    assert.ok(writes / 2 <= 12, `todo writes were not bounded: ${writes / 2}`);
+    await vscode.workspace.getConfiguration('daisy').update('maxToolActions', 8);
+  });
+
   await test('Show Git Diff warns when the folder is not a Git repo', async () => {
     hooks.messages.length = 0;
     hooks.openedDocs.length = 0;

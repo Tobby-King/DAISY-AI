@@ -9,6 +9,7 @@ builds first). `npm test` deliberately skips them — see `vitest.config.ts`.
 | `extension.suite.js` | `npm run test:extension` | Activation, all 10 commands, diff/command approval, model routing, config changes |
 | `webview.suite.js` | `npm run test:webview` | The chat panel's own inline script: rendering, streaming, the Stop/refresh buttons, HTML-injection safety, CSP |
 | `cli.suite.sh` | `npm run test:cli` | Every subcommand plus interactive mode over a real pty — `/mode`, `/model`, `/status`, `/diff`, `/clear`, `/exit`, Ctrl+C |
+| `mcp.suite.js` | `npm run test:mcp` | A real MCP client driving `daisy mcp` over a real stdio pipe — the tool set served, the workspace and secret boundaries, and opt-in document rendering |
 | `real-model.suite.js` | `npm run test:real` | End-to-end against a live Ollama. Slow (minutes) and needs models installed, so it is not part of `test:integration` |
 
 ## How the extension suite runs without VS Code

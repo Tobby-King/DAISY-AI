@@ -99,7 +99,7 @@ async function withServer<T>(
   if (!(await approve(command, `${action}\nStart project-configured MCP server "${server}". Review this command carefully.`))) {
     return fail(`Starting MCP server "${server}" was declined by the user.`);
   }
-  const client = new Client({ name: 'daisy-ai', version: '0.1.0' });
+  const client = new Client({ name: 'daisy-ai', version: '0.2.0' });
   const transport = new StdioClientTransport({
     command: config.command,
     args: config.args,

@@ -57,7 +57,7 @@ done
 check "run documents a model flag" "$OUT/help.txt" "run .*prompt"
 
 node "$CLI" --version > "$OUT/version.txt" 2>&1
-check "--version prints 0.1.0" "$OUT/version.txt" "0\.1\.0"
+check "--version prints the package version" "$OUT/version.txt" "0\.2\.0"
 
 node "$CLI" status > "$OUT/status.txt" 2>&1
 check "status shows the workspace" "$OUT/status.txt" "Workspace: $RWS"

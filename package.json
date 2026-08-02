@@ -2,7 +2,7 @@
   "name": "daisy-ai",
   "displayName": "DAISY AI",
   "description": "Local AI coding assistant powered by Ollama. CLI + VS Code extension sharing one core.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "daisy-ai",
   "license": "MIT",
   "engines": {
@@ -150,7 +150,7 @@
           "default": 16384,
           "minimum": 1024,
           "maximum": 131072,
-          "description": "Context window requested from Ollama. Ollama's own default is 4096 — smaller than DAISY's prompt, so it silently truncates the system prompt. A full 8-action run reaches about 16k tokens. Lower this if you run out of memory."
+          "description": "Context window requested from Ollama. Ollama's own default is 4096 \u2014 smaller than DAISY's prompt, so it silently truncates the system prompt. A full 8-action run reaches about 16k tokens. Lower this if you run out of memory."
         },
         "daisy.keepAlive": {
           "type": "string",
@@ -185,7 +185,7 @@
         "daisy.allowNetwork": {
           "type": "boolean",
           "default": false,
-          "description": "Let DAISY read the internet. OFF by default — DAISY is local-only unless you enable this. Requests are GET only and never send your code; each host is approved separately. Web pages are untrusted input, so treat anything DAISY reports from one with the same suspicion you would give the page itself."
+          "description": "Let DAISY read the internet. OFF by default \u2014 DAISY is local-only unless you enable this. Requests are GET only and never send your code; each host is approved separately. Web pages are untrusted input, so treat anything DAISY reports from one with the same suspicion you would give the page itself."
         },
         "daisy.allowedHosts": {
           "type": "array",
@@ -247,9 +247,10 @@
     "test:webview": "node tests/integration/webview.suite.js",
     "test:cli": "tests/integration/cli.suite.sh",
     "test:real": "node tests/integration/real-model.suite.js",
-    "test:integration": "npm run build && npm run test:extension && npm run test:webview && npm run test:cli",
+    "test:integration": "npm run build && npm run test:extension && npm run test:webview && npm run test:mcp && npm run test:cli",
     "test:all": "npm run typecheck && npm test && npm run test:integration",
-    "package:extension": "npm run build && vsce package"
+    "package:extension": "npm run build && vsce package",
+    "test:mcp": "node tests/integration/mcp.suite.js"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.30.0",

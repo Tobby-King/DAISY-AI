@@ -522,7 +522,7 @@ const program = new Command();
 program
   .name('daisy')
   .description('DAISY AI — local coding assistant powered by Ollama')
-  .version('0.1.0');
+  .version('0.2.0');
 
 program
   .command('ask <prompt>')
@@ -603,6 +603,26 @@ program
       const size = m.size ? `${(m.size / 1e9).toFixed(1)} GB` : '';
       console.log(`  ${m.name.padEnd(34)} ${size.padEnd(9)} ${tags}`);
     }
+  });
+
+program
+  .command('mcp')
+  .description('Serve DAISY\'s tools over MCP on stdio, for OpenCode or another agent')
+  .option('--allow-documents', 'also expose write_document, which renders PDFs and Word files')
+  .action(async (options: { allowDocuments?: boolean }) => {
+    // stdout is the protocol channel: anything printed there corrupts it.
+    const { runMcpServer, servedToolNames } = await import('../core/mcpServer');
+    console.error(
+      chalk.dim(
+        `DAISY MCP server on stdio — ${servedToolNames(options.allowDocuments).join(', ')}\n` +
+          `Workspace: ${workspaceRoot}`,
+      ),
+    );
+    await runMcpServer({
+      workspaceRoot,
+      config: loadConfig(),
+      allowDocuments: options.allowDocuments,
+    });
   });
 
 program

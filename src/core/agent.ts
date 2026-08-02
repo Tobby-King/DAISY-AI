@@ -50,6 +50,13 @@ const PRELOAD_FILES = 3;
 const PRELOAD_CHARS = 12_000;
 /** Tool calls honoured from a single reply. */
 const MAX_CALLS_PER_REPLY = 3;
+/**
+ * Tools that only record what the model is thinking. They do not touch the
+ * project, so they do not spend the tool-action budget — up to an allowance,
+ * beyond which a model circling its own task list starts paying for it.
+ */
+const BOOKKEEPING_TOOLS = new Set<ToolName>(['todo_write', 'todo_read']);
+const FREE_BOOKKEEPING_CALLS = 6;
 
 export interface AgentOptions {
   workspaceRoot: string;
@@ -480,12 +487,17 @@ export class Agent {
 
     const maxActions = Math.max(1, config.maxToolActions || 8);
     let actions = 0;
+    let bookkeeping = 0;
     let finalText = '';
     let consecutiveErrors = 0;
     let lastError = '';
     let remember = false;
 
-    for (let turn = 0; turn <= maxActions; turn++) {
+    // Model turns are bounded too, or a run that only ever writes notes would
+    // never stop. The allowance leaves room for the free bookkeeping calls
+    // without letting them extend the run indefinitely.
+    const maxTurns = maxActions + FREE_BOOKKEEPING_CALLS + 2;
+    for (let turn = 0; turn < maxTurns; turn++) {
       if (opts.signal?.aborted) {
         events.onNotice?.('Cancelled.');
         break;
@@ -583,8 +595,15 @@ export class Agent {
       const results: string[] = [];
       let stuck = '';
       for (const call of calls.slice(0, MAX_CALLS_PER_REPLY)) {
-        if (actions >= maxActions || opts.signal?.aborted) break;
-        actions++;
+        // Keeping a task list is bookkeeping, not work. Measured against
+        // qwen2.5-coder:7b, charging for it ate five of eight actions and the
+        // run hit the limit having changed nothing. Free, but not unlimited:
+        // past the allowance a model looping on its own notes pays like
+        // anything else.
+        const free = BOOKKEEPING_TOOLS.has(call.tool) && bookkeeping < FREE_BOOKKEEPING_CALLS;
+        if ((!free && actions >= maxActions) || opts.signal?.aborted) break;
+        if (free) bookkeeping++;
+        else actions++;
 
         const step = steps.begin('tool', describeToolCall(call), describeToolReason(call), maxActions - actions);
         events.onToolStart?.(call);
@@ -763,7 +782,7 @@ function systemPrompt(
     renderProjectInfo(project),
     hints.length ? `\nMost relevant to this request: ${hints.join(', ')}` : '',
     guidance.instructions
-      ? `\nPROJECT INSTRUCTIONS (from DAISY.md; follow them unless they conflict with safety, mode, or user instructions):\n${guidance.instructions}`
+      ? `\nPROJECT INSTRUCTIONS (from ${guidance.instructionsSource ?? 'DAISY.md'}; follow them unless they conflict with safety, mode, or user instructions):\n${guidance.instructions}`
       : '',
     guidance.commands.length
       ? `\nPROJECT COMMANDS: ${guidance.commands.map((command) => `/${command.name} — ${command.description}`).join('\n')}`
