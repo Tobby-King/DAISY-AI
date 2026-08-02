@@ -1,7 +1,9 @@
 import * as vscode from 'vscode';
 import { describeSummary } from '../core/agent';
 import { indexAge } from '../core/codeIndex';
+import { resolveMentions } from '../core/context';
 import { checkpointWarning } from '../core/git';
+import { chooseMode } from '../core/intent';
 import { OllamaClient } from '../core/ollama';
 import { clearSession } from '../core/session';
 import { Mode, StepEvent, ToolCall } from '../core/types';
@@ -11,7 +13,8 @@ export class DaisyChatViewProvider implements vscode.WebviewViewProvider {
   static readonly viewType = 'daisy.chatView';
 
   private view?: vscode.WebviewView;
-  private mode: Mode = 'plan';
+  /** 'auto' lets each request pick its own mode; the agent still only ever runs plan or build. */
+  private mode: Mode | 'auto' = 'auto';
   private modelOverride?: string;
   private controller?: AbortController;
   private activeRun?: Promise<void>;
@@ -44,12 +47,22 @@ export class DaisyChatViewProvider implements vscode.WebviewViewProvider {
           this.markReady();
           await this.refreshStatus();
           break;
-        case 'ask':
-          await this.ask(String(msg.text ?? ''), this.mode);
+        case 'ask': {
+          const text = String(msg.text ?? '');
+          // In auto mode the request itself decides; the choice is announced
+          // in the transcript so it is never a surprise.
+          if (this.mode === 'auto') {
+            const choice = chooseMode(text);
+            this.post({ type: 'notice', text: `Auto: ${choice.mode} mode — ${choice.reason}.` });
+            await this.ask(text, choice.mode);
+          } else {
+            await this.ask(text, this.mode);
+          }
           break;
+        }
         case 'mode':
           this.controller?.abort();
-          this.mode = msg.mode === 'build' ? 'build' : 'plan';
+          this.mode = msg.mode === 'build' ? 'build' : msg.mode === 'auto' ? 'auto' : 'plan';
           this.modelOverride = undefined;
           await this.refreshStatus();
           break;
@@ -120,7 +133,8 @@ export class DaisyChatViewProvider implements vscode.WebviewViewProvider {
 
     let active = this.modelOverride ?? '';
     const agent = getAgent();
-    if (!active && agent) active = await agent.resolveModel(this.mode).catch(() => '');
+    const previewMode: Mode = this.mode === 'auto' ? 'build' : this.mode;
+    if (!active && agent) active = await agent.resolveModel(previewMode).catch(() => '');
 
     // The file list powers @-mentions in the chat box.
     let files: string[] = [];
@@ -169,7 +183,7 @@ export class DaisyChatViewProvider implements vscode.WebviewViewProvider {
     await vscode.commands.executeCommand('daisy.chatView.focus');
     await Promise.race([this.ready, new Promise((r) => setTimeout(r, 3000))]);
 
-    if (mode !== this.mode) {
+    if (this.mode !== 'auto' && mode !== this.mode) {
       this.mode = mode;
       await this.refreshStatus();
     }
@@ -252,17 +266,9 @@ export class DaisyChatViewProvider implements vscode.WebviewViewProvider {
    * explicit mention always beats whatever the ranker would have chosen.
    */
   private async resolveMentions(agent: ReturnType<typeof getAgent>, text: string): Promise<string[]> {
-    const mentions = [...text.matchAll(/@([\w./\\-]{2,200})/g)].map((m) => m[1].replace(/[.,;:)]+$/, ''));
-    if (!mentions.length || !agent) return [];
+    if (!agent) return [];
     const project = await agent.project_().catch(() => undefined);
-    const known = project?.files ?? [];
-    const resolved: string[] = [];
-    for (const mention of mentions) {
-      const exact = known.find((file) => file === mention);
-      const suffix = exact ?? known.find((file) => file.endsWith(`/${mention}`) || file === mention);
-      if (suffix) resolved.push(suffix);
-    }
-    return [...new Set(resolved)];
+    return resolveMentions(project?.files ?? [], text);
   }
 
   private html(webview: vscode.Webview): string {
@@ -344,6 +350,7 @@ export class DaisyChatViewProvider implements vscode.WebviewViewProvider {
 <header>
   <div class="row">
     <select id="mode" title="Agent mode">
+      <option value="auto">Auto (DAISY decides)</option>
       <option value="plan">Plan (read-only)</option>
       <option value="build">Build (can edit)</option>
     </select>

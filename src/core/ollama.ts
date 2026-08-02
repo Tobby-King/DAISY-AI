@@ -122,7 +122,11 @@ export class OllamaClient {
         signal: opts.signal,
         body: JSON.stringify({
           model: opts.model,
-          messages: opts.messages,
+          // `images` is dropped unless the message actually carries one, so a
+          // text-only model never sees an unexpected field.
+          messages: opts.messages.map((m) =>
+            m.images?.length ? { role: m.role, content: m.content, images: m.images } : { role: m.role, content: m.content },
+          ),
           stream: true,
           keep_alive: opts.keepAlive ?? DEFAULT_CONFIG.keepAlive,
           options: {
@@ -377,6 +381,23 @@ export function suggestModels(models: OllamaModel[]): { coding: string; reasonin
   );
   const reasoning = toolCapable ?? coding ?? find(/deepseek/i) ?? '';
   return { coding, reasoning };
+}
+
+/**
+ * Models that can actually decode an image. Sending images to a text-only
+ * model is worse than refusing: Ollama accepts the field and the model
+ * confidently describes something it never saw.
+ */
+const VISION_PATTERNS = [/llava/i, /bakllava/i, /moondream/i, /vision/i, /-vl\b/i, /vl:/i, /minicpm-v/i, /gemma3/i];
+
+export function isVisionModel(model: string): boolean {
+  return VISION_PATTERNS.some((re) => re.test(model));
+}
+
+/** Picks an installed vision model, preferring the configured one. */
+export function suggestVisionModel(models: OllamaModel[], configured?: string): string {
+  if (configured && isVisionModel(configured)) return configured;
+  return models.map((m) => m.name).find(isVisionModel) ?? '';
 }
 
 /** True for models that will not reliably drive DAISY's tool protocol. */

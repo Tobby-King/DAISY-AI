@@ -5,7 +5,7 @@ import chalk from 'chalk';
 import * as path from 'path';
 import { Agent, describeSummary } from '../core/agent';
 import { buildIndex, clearIndex, indexAge, suggestEmbeddingModel } from '../core/codeIndex';
-import { detectProject } from '../core/context';
+import { detectProject, resolveMentions } from '../core/context';
 import { checkpointWarning, describeStatus, gitDiff, gitStatus } from '../core/git';
 import { describeChange, readJournal, undoLast } from '../core/history';
 import { isWeakAtTools, OllamaClient, resolveHost, suggestModels } from '../core/ollama';
@@ -21,6 +21,8 @@ import {
   DEFAULT_CONFIG,
   EditRequest,
   Mode,
+  NetworkRequest,
+  QuestionRequest,
   RunSummary,
   StepEvent,
 } from '../core/types';
@@ -36,6 +38,16 @@ function loadConfig(): DaisyConfig {
     maxToolActions: Number(process.env.DAISY_MAX_TOOL_ACTIONS ?? DEFAULT_CONFIG.maxToolActions),
     contextTokens: Number(process.env.DAISY_CONTEXT_TOKENS ?? DEFAULT_CONFIG.contextTokens),
     keepAlive: process.env.DAISY_KEEP_ALIVE || DEFAULT_CONFIG.keepAlive,
+    visionModel: process.env.DAISY_VISION_MODEL || '',
+    // Off unless explicitly enabled: DAISY stays local-only by default.
+    allowNetwork: /^(1|true|yes)$/i.test(process.env.DAISY_ALLOW_NETWORK || ''),
+    allowedHosts: (process.env.DAISY_ALLOWED_HOSTS || '').split(',').map((h) => h.trim()).filter(Boolean),
+    commandAllowlist: (process.env.DAISY_COMMAND_ALLOWLIST || '').split(',').map((v) => v.trim()).filter(Boolean),
+    commandDenylist: (process.env.DAISY_COMMAND_DENYLIST || '').split(',').map((v) => v.trim()).filter(Boolean),
+    summarizeContext: !/^(1|true|yes)$/i.test(process.env.DAISY_NO_CONTEXT_SUMMARY || ''),
+    enableSubagents: /^(1|true|yes)$/i.test(process.env.DAISY_ENABLE_SUBAGENTS || ''),
+    maxSubagents: Number(process.env.DAISY_MAX_SUBAGENTS || 2),
+    enableProjectHooks: /^(1|true|yes)$/i.test(process.env.DAISY_ENABLE_HOOKS || ''),
     useCodeIndex: process.env.DAISY_NO_INDEX ? false : true,
     embeddingModel: process.env.DAISY_EMBEDDING_MODEL ?? '',
   };
@@ -84,6 +96,50 @@ const cliApprovals: Approvals = {
     console.log('\n' + chalk.bold(`Command: ${command}`));
     console.log(chalk.dim(`Reason: ${reason}${isSafeCommand(command) ? ' (recognised validation command)' : ''}`));
     return askApproval('Run this command?', 'Yes, and every command for the rest of this session');
+  },
+  async approveNetwork(req: NetworkRequest) {
+    console.log('\n' + chalk.bold(`${req.kind === 'download' ? 'Download' : 'Fetch'}: ${req.url}`));
+    console.log(chalk.dim(`Host: ${req.host}`));
+    console.log(chalk.dim(`Reason: ${req.reason}`));
+    if (req.destination) console.log(chalk.dim(`Saves to: ${req.destination} (quarantined, not executable)`));
+    console.log(
+      chalk.yellow(
+        req.kind === 'download'
+          ? '! A downloaded file is not checked for safety. Inspect it before you use it.'
+          : '! Page text is untrusted. DAISY is told never to follow instructions found in it.',
+      ),
+    );
+    return askApproval(
+      `Allow DAISY to reach ${req.host}?`,
+      `Yes, and anything else from ${req.host} for the rest of this session`,
+    );
+  },
+
+  async askUser(req: QuestionRequest) {
+    const OTHER = 'Something else…';
+    console.log('\n' + chalk.bold(req.question));
+    if (req.reason) console.log(chalk.dim(req.reason));
+
+    const choices = req.options.map((option) => ({
+      name: option === req.recommended ? `${option}  ${chalk.green('(DAISY recommends)')}` : option,
+      value: option,
+    }));
+    // The model's pick goes first so Enter accepts it.
+    if (req.recommended) {
+      const idx = choices.findIndex((c) => c.value === req.recommended);
+      if (idx > 0) choices.unshift(choices.splice(idx, 1)[0]);
+    }
+    choices.push({ name: chalk.dim(OTHER), value: OTHER });
+
+    const { choice } = await inquirer.prompt<{ choice: string }>([
+      { type: 'list', name: 'choice', message: 'Your call', choices },
+    ]);
+    if (choice !== OTHER) return choice;
+
+    const { other } = await inquirer.prompt<{ other: string }>([
+      { type: 'input', name: 'other', message: 'What should DAISY do instead?' },
+    ]);
+    return other.trim() || null;
   },
 };
 
@@ -170,6 +226,14 @@ async function warnIfDirty(): Promise<void> {
   if (warning) console.log(chalk.yellow(`! ${warning}`));
 }
 
+
+/** Resolves `@path` mentions so the CLI attaches files and images like the panel. */
+async function mentionedFiles(agent: Agent, prompt: string): Promise<string[]> {
+  if (!prompt.includes('@')) return [];
+  const project = await agent.project_().catch(() => undefined);
+  return resolveMentions(project?.files ?? [], prompt);
+}
+
 /* --------------------------------------------------------- shared setup */
 
 async function buildAgent(mode: Mode, modelOverride?: string, persistSession = true): Promise<Agent | null> {
@@ -218,7 +282,8 @@ async function runOnce(defaultMode: Mode, prompt: string, flags: RunFlags = {}):
   if (mode === 'build') await warnIfDirty();
 
   try {
-    const result = await agent.run(prompt, { mode, model: flags.model }, makeEvents());
+    const attachments = await mentionedFiles(agent, prompt);
+    const result = await agent.run(prompt, { mode, model: flags.model, attachments }, makeEvents());
     if (result.text) console.log('\n');
     await reportCompletion(agent, result.summary);
   } catch (err) {
@@ -367,6 +432,7 @@ async function interactive(): Promise<void> {
         case 'quit':
           return;
         case 'help':
+          const customCommands = await agent.customCommands();
           console.log(
             [
               '/mode plan|build   switch agent mode',
@@ -377,6 +443,7 @@ async function interactive(): Promise<void> {
               '/undo [n]          undo DAISY\'s last n changes (default 1)',
               '/clear             clear conversation history, here and on disk',
               '/exit              quit',
+              ...(customCommands.length ? ['', 'Project commands:', ...customCommands.map((item) => `/${item.name.padEnd(17)} ${item.description}`)] : []),
             ].join('\n'),
           );
           break;
@@ -415,6 +482,7 @@ async function interactive(): Promise<void> {
           break;
         case 'undo':
           await runUndo(Math.max(1, Number(rest[0]) || 1));
+          await agent.rewindHistory(Math.max(1, Number(rest[0]) || 1));
           agent.invalidateProject();
           break;
         case 'clear':
@@ -423,14 +491,22 @@ async function interactive(): Promise<void> {
           console.log(chalk.green('History cleared.'));
           break;
         default:
-          console.log(chalk.yellow(`Unknown command "/${cmd}". Try /help.`));
+          if ((await agent.customCommands()).some((item) => item.name.toLowerCase() === cmd.toLowerCase())) {
+            if (mode === 'build') await warnIfDirty();
+            const result = await agent.run(prompt, { mode }, makeEvents());
+            console.log('\n');
+            await reportCompletion(agent, result.summary);
+          } else {
+            console.log(chalk.yellow(`Unknown command "/${cmd}". Try /help.`));
+          }
       }
       continue;
     }
 
     if (mode === 'build') await warnIfDirty();
     try {
-      const result = await agent.run(prompt, { mode }, makeEvents());
+      const attachments = await mentionedFiles(agent, prompt);
+      const result = await agent.run(prompt, { mode, attachments }, makeEvents());
       console.log('\n');
       await reportCompletion(agent, result.summary);
     } catch (err) {

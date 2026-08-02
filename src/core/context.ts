@@ -336,6 +336,23 @@ function truncateMiddle(text: string, max: number, label: string): string {
   return text.slice(0, head) + marker + text.slice(text.length - (available - head));
 }
 
+/**
+ * Files the user named with `@path`. Shared by both front ends so a mention
+ * behaves identically in the terminal and the VS Code panel.
+ *
+ * An unmatched mention is passed through rather than dropped: the seeded file
+ * list is capped, so a real file may be missing from it, and every tool still
+ * enforces the workspace, credential and binary rules before reading anything.
+ */
+export function resolveMentions(knownFiles: string[], text: string): string[] {
+  const mentions = [...text.matchAll(/@([\w./\\-]{2,200})/g)].map((m) => m[1].replace(/[.,;:)]+$/, ''));
+  if (mentions.length === 0) return [];
+  const resolved = mentions.map(
+    (mention) => knownFiles.find((file) => file === mention || file.endsWith(`/${mention}`)) ?? mention,
+  );
+  return [...new Set(resolved)];
+}
+
 /** Trims conversation history so the prompt stays within budget. */
 export function trimHistory<T extends { content: string }>(messages: T[], maxMessages = LIMITS.historyMessages): T[] {
   const recent = messages.slice(-maxMessages);

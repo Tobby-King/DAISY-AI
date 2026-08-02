@@ -21,11 +21,26 @@ export type ToolName =
   | 'run_command'
   | 'git_status'
   | 'git_diff'
-  | 'git_commit';
+  | 'git_commit'
+  | 'read_image'
+  | 'fetch_url'
+  | 'download_file'
+  | 'todo_write'
+  | 'todo_read'
+  | 'mcp_list'
+  | 'mcp_call'
+  | 'delegate_tasks'
+  | 'start_command'
+  | 'command_status'
+  | 'stop_command'
+  | 'ask_user'
+  | 'write_document';
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
   content: string;
+  /** Base64 image data (no data: prefix). Only vision models read these. */
+  images?: string[];
 }
 
 export interface OllamaModel {
@@ -50,6 +65,26 @@ export interface DaisyConfig {
   useCodeIndex: boolean;
   /** Embedding model used to add semantic scoring to the index. Empty = lexical only. */
   embeddingModel: string;
+  /** Vision model for reading images. Empty = auto-detect an installed one. */
+  visionModel: string;
+  /**
+   * Master switch for leaving the machine. Off by default: DAISY is a
+   * local-only assistant unless the user deliberately opts in.
+   */
+  allowNetwork: boolean;
+  /** Hosts reachable when network access is on. Empty = ask for every host. */
+  allowedHosts: string[];
+  /** Direct-process command prefixes that may run without a prompt. */
+  commandAllowlist: string[];
+  /** Direct-process command prefixes that are blocked even when otherwise approved. */
+  commandDenylist: string[];
+  /** Compact older conversation turns with the local model instead of silently dropping them. */
+  summarizeContext: boolean;
+  /** Opt-in because concurrent local inference can exceed available VRAM. */
+  enableSubagents: boolean;
+  maxSubagents: number;
+  /** Execute .daisy/hooks.json entries through the normal command approval boundary. */
+  enableProjectHooks: boolean;
 }
 
 export const DEFAULT_CONFIG: DaisyConfig = {
@@ -65,6 +100,15 @@ export const DEFAULT_CONFIG: DaisyConfig = {
   keepAlive: '30m',
   useCodeIndex: true,
   embeddingModel: '',
+  visionModel: '',
+  allowNetwork: false,
+  allowedHosts: [],
+  commandAllowlist: [],
+  commandDenylist: [],
+  summarizeContext: true,
+  enableSubagents: false,
+  maxSubagents: 2,
+  enableProjectHooks: false,
 };
 
 /** Applies the same defensive limits to CLI, extension, and programmatic use. */
@@ -82,7 +126,25 @@ export function normaliseConfig(config: DaisyConfig): DaisyConfig {
     keepAlive: /^\d+(?:ms|s|m|h)$/.test(config.keepAlive) ? config.keepAlive : DEFAULT_CONFIG.keepAlive,
     useCodeIndex: config.useCodeIndex !== false,
     embeddingModel: typeof config.embeddingModel === 'string' ? config.embeddingModel : '',
+    visionModel: typeof config.visionModel === 'string' ? config.visionModel : '',
+    // Opt-in, and only ever by an explicit `true`.
+    allowNetwork: config.allowNetwork === true,
+    allowedHosts: Array.isArray(config.allowedHosts)
+      ? config.allowedHosts.filter((h): h is string => typeof h === 'string' && h.trim().length > 0).map((h) => h.trim().toLowerCase())
+      : [],
+    commandAllowlist: normaliseRules(config.commandAllowlist),
+    commandDenylist: normaliseRules(config.commandDenylist),
+    summarizeContext: config.summarizeContext !== false,
+    enableSubagents: config.enableSubagents === true,
+    maxSubagents: Math.min(3, Math.max(1, Number.isFinite(config.maxSubagents) ? Math.floor(config.maxSubagents) : 2)),
+    enableProjectHooks: config.enableProjectHooks === true,
   };
+}
+
+function normaliseRules(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return [...new Set(value.filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim()).filter((item) => item.length > 0 && item.length <= 500))];
 }
 
 export type EditAction = 'create' | 'update' | 'delete' | 'rename';
@@ -115,9 +177,43 @@ export function isApproved(decision: ApprovalDecision): boolean {
  * Host-specific approval surface. The CLI implements it with prompts, the
  * extension with VS Code dialogs and the built-in diff view.
  */
+/**
+ * A question the model wants answered before it commits to an approach, with a
+ * recommendation and a way to say something else entirely.
+ */
+export interface QuestionRequest {
+  question: string;
+  options: string[];
+  /** The model's own pick, if it has one. Must appear in options. */
+  recommended?: string;
+  /** Why it is asking, shown alongside the choices. */
+  reason?: string;
+}
+
 export interface Approvals {
   approveEdit(req: EditRequest): Promise<ApprovalDecision>;
   approveCommand(command: string, reason: string): Promise<ApprovalDecision>;
+  /**
+   * Leaving the machine is its own decision, separate from editing files, so
+   * "always allow edits" never silently grants network access. Approval is
+   * per-host: agreeing to one domain says nothing about the next.
+   */
+  approveNetwork?(request: NetworkRequest): Promise<ApprovalDecision>;
+  /**
+   * Puts a question to the user and returns their answer, or null if they
+   * dismissed it. Hosts that cannot ask leave this undefined, and the tool
+   * tells the model to decide for itself rather than stalling.
+   */
+  askUser?(request: QuestionRequest): Promise<string | null>;
+}
+
+export interface NetworkRequest {
+  kind: 'fetch' | 'download';
+  url: string;
+  host: string;
+  reason: string;
+  /** Where a download will land, relative to the workspace. */
+  destination?: string;
 }
 
 /** Approves nothing — used for plan mode and tests. */
@@ -126,6 +222,9 @@ export const denyAll: Approvals = {
     return false;
   },
   async approveCommand() {
+    return false;
+  },
+  async approveNetwork() {
     return false;
   },
 };

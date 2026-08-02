@@ -246,10 +246,10 @@ async function main() {
     assert.strictEqual(status.connected, true, 'should be connected to fake Ollama');
     assert.strictEqual(status.workspace, path.basename(root));
     assert.deepStrictEqual(status.models, ['qwen2.5-coder:7b', 'deepseek-r1:7b']);
-    assert.strictEqual(status.mode, 'plan');
+    assert.strictEqual(status.mode, 'auto');
     // suggestModels() now routes reasoning to a *tool-capable* model, so with
     // this model set both modes land on qwen — deepseek-r1 is never auto-picked.
-    assert.strictEqual(status.model, 'qwen2.5-coder:7b', 'plan mode should route to the tool-capable model');
+    assert.strictEqual(status.model, 'qwen2.5-coder:7b', 'auto mode preview should route to the tool-capable model');
   });
 
   await test('reasoning routing skips deepseek-r1 in favour of a tool-capable model', () => {
@@ -782,6 +782,192 @@ async function main() {
   });
 
   /* ====================================================== editor commands */
+  /* ============================================== questions and documents */
+  group('Asking the user');
+
+  await test('ask_user offers the options with the recommendation pinned first', async () => {
+    hooks.quickPicks.length = 0;
+    // Answer with whichever item the extension put at the top.
+    hooks.answers.quickPick.push((rec) => rec.items[0]);
+    ollama.state.script = [
+      fence({
+        tool: 'ask_user',
+        args: {
+          question: 'Where should the cache live?',
+          options: ['In-memory', 'Redis', 'On disk'],
+          recommended: 'Redis',
+          reason: 'they have different operational costs',
+        },
+      }),
+      'Going with Redis as you chose.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'add a cache' });
+    await waitFor(() => lastPost(wv.posted, 'end'), 15000);
+
+    assert.strictEqual(hooks.quickPicks.length, 1, 'no question was put to the user');
+    const pick = hooks.quickPicks[0];
+    assert.ok(/Where should the cache live/.test(pick.placeHolder), 'the question is not shown');
+    assert.strictEqual(pick.items[0].label, 'Redis', 'the recommendation should be the default choice');
+    assert.ok(/recommend/i.test(pick.items[0].description), 'the recommendation is not marked');
+    assert.strictEqual(pick.items[pick.items.length - 1].label, 'Something else…', 'no free-text escape hatch');
+
+    const sent = ollama.state.requests[ollama.state.requests.length - 1].messages
+      .filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+    assert.ok(/The user chose: Redis/.test(sent), 'the answer never reached the model');
+  });
+
+  await test('answering "Something else…" sends the typed reply back', async () => {
+    hooks.answers.quickPick.push((rec) => rec.items.find((i) => i.label === 'Something else…'));
+    hooks.answers.inputBox.push('Use SQLite, we already ship it');
+    ollama.state.script = [
+      fence({ tool: 'ask_user', args: { question: 'Which store?', options: ['Redis', 'Postgres'], recommended: 'Redis' } }),
+      'SQLite it is.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'pick a store' });
+    await waitFor(() => lastPost(wv.posted, 'end'), 15000);
+    const sent = ollama.state.requests[ollama.state.requests.length - 1].messages
+      .filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+    assert.ok(/The user chose: Use SQLite/.test(sent), 'the free-text answer was lost');
+  });
+
+  await test('dismissing the question tells the model to carry on, not to stall', async () => {
+    hooks.answers.quickPick.push(undefined); // user pressed Escape
+    ollama.state.script = [
+      fence({ tool: 'ask_user', args: { question: 'Which store?', options: ['Redis', 'Postgres'], recommended: 'Redis' } }),
+      'Proceeding with Redis, my recommendation.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'pick a store' });
+    await waitFor(() => lastPost(wv.posted, 'end'), 15000);
+    const sent = ollama.state.requests[ollama.state.requests.length - 1].messages
+      .filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+    assert.ok(/did not choose/.test(sent), 'a dismissed question should still unblock the run');
+    assert.ok(!/error/i.test(lastPost(wv.posted, 'end').summary || ''), 'dismissal was treated as a failure');
+  });
+
+  group('Documents');
+
+  // An earlier test granted "Always in this session", which would silently
+  // auto-approve everything below. These tests are about the approval itself.
+  const resetPolicy = () => {
+    const agent = extension.getAgent();
+    agent.policy.alwaysEdits = false;
+    agent.policy.alwaysCommands = false;
+  };
+  resetPolicy();
+
+  await test('write_document produces a real PDF after approval', async () => {
+    hooks.answers.message.push('Apply');
+    ollama.state.script = [
+      fence({
+        tool: 'write_document',
+        args: {
+          path: 'docs/report.pdf',
+          title: 'Bug Report',
+          content: '# Findings\n\n- the loop bound is wrong\n\nDetail follows.',
+          reason: 'the user asked for a report',
+        },
+      }),
+      'Wrote docs/report.pdf.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'mode', mode: 'build' });
+    await wv.send({ type: 'ask', text: 'write me a PDF report' });
+    await waitFor(() => lastPost(wv.posted, 'end'), 20000);
+
+    const file = path.join(root, 'docs/report.pdf');
+    assert.ok(fs.existsSync(file), 'the PDF was not written');
+    const bytes = fs.readFileSync(file);
+    assert.strictEqual(bytes.subarray(0, 5).toString('latin1'), '%PDF-', 'the file is not a PDF');
+    assert.ok(bytes.length > 500, 'the PDF is suspiciously small');
+
+    // The approval showed the source text, since a PDF has no readable diff.
+    const shown = hooks.diffCalls[hooks.diffCalls.length - 1];
+    const preview = hooks.contentProviders.get('daisy-preview').provideTextDocumentContent(shown.right);
+    assert.ok(/loop bound is wrong/.test(preview), 'the user could not review what would be rendered');
+  });
+
+  await test('declining leaves no document behind', async () => {
+    resetPolicy();
+    hooks.answers.message.push(undefined);
+    ollama.state.script = [
+      fence({ tool: 'write_document', args: { path: 'docs/secret.docx', content: '# No', reason: 'test' } }),
+      'You declined.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'write a word doc' });
+    await waitFor(() => lastPost(wv.posted, 'end'), 20000);
+    assert.ok(!fs.existsSync(path.join(root, 'docs/secret.docx')), 'a declined document was still written');
+  });
+
+  await test('read_file extracts text from the PDF it just wrote', async () => {
+    ollama.state.script = [
+      fence({ tool: 'read_file', args: { path: 'docs/report.pdf' } }),
+      'The report lists one finding.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'mode', mode: 'plan' });
+    await wv.send({ type: 'ask', text: 'what does docs/report.pdf say?' });
+    await waitFor(() => lastPost(wv.posted, 'end'), 30000);
+    const sent = ollama.state.requests[ollama.state.requests.length - 1].messages
+      .filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+    assert.ok(/extracted text/.test(sent), 'the PDF was not read as a document');
+    assert.ok(/loop bound is wrong/.test(sent), 'the PDF text never reached the model');
+  });
+
+  await test('a Word document survives the esbuild bundle, both written and read', async () => {
+    // mammoth and docx are bundled into the shipped extension; this proves the
+    // bundle did not mangle them, which unit tests running through tsx cannot.
+    resetPolicy();
+    hooks.answers.message.push('Apply');
+    ollama.state.script = [
+      fence({
+        tool: 'write_document',
+        args: {
+          path: 'docs/notes.docx',
+          title: 'Handover Notes',
+          content: '# Context\n\n- the retry loop is unbounded\n\nOwner: the platform team.',
+          reason: 'the user asked for a Word document',
+        },
+      }),
+      'Wrote docs/notes.docx.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'mode', mode: 'build' });
+    await wv.send({ type: 'ask', text: 'write me a word document' });
+    await waitFor(() => lastPost(wv.posted, 'end'), 30000);
+
+    const file = path.join(root, 'docs/notes.docx');
+    assert.ok(fs.existsSync(file), 'the .docx was not written');
+    const head = fs.readFileSync(file).subarray(0, 2).toString('latin1');
+    assert.strictEqual(head, 'PK', 'a .docx must be a zip archive');
+
+    ollama.state.script = [
+      fence({ tool: 'read_file', args: { path: 'docs/notes.docx' } }),
+      'The notes mention an unbounded retry loop.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'mode', mode: 'plan' });
+    await wv.send({ type: 'ask', text: 'what is in docs/notes.docx?' });
+    await waitFor(() => lastPost(wv.posted, 'end'), 30000);
+    const sent = ollama.state.requests[ollama.state.requests.length - 1].messages
+      .filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+    assert.ok(/retry loop is unbounded/.test(sent), 'the Word text never reached the model');
+  });
+
+  await test('plan mode refuses to write a document', async () => {
+    ollama.state.script = [
+      fence({ tool: 'write_document', args: { path: 'docs/nope.pdf', content: '# No', reason: 'test' } }),
+      'I cannot write in plan mode.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'write a pdf' });
+    await waitFor(() => lastPost(wv.posted, 'end'), 20000);
+    assert.ok(!fs.existsSync(path.join(root, 'docs/nope.pdf')), 'plan mode wrote a file');
+  });
+
   group('Editor commands');
 
   const promptFor = () => {

@@ -82,8 +82,16 @@ export function describeToolCall(call: ToolCall): string {
     case 'git_commit':
       return `Commit "${str('message')}"`;
     default:
-      return String(call.tool);
+      // A tool added since this switch was written still reads as a sentence
+      // rather than as an identifier: "todo_write" -> "Todo write".
+      return humanise(String(call.tool), str('path') || str('url') || str('name') || str('query'));
   }
+}
+
+function humanise(tool: string, subject: string): string {
+  const words = tool.replace(/_/g, ' ').trim();
+  const label = words.charAt(0).toUpperCase() + words.slice(1);
+  return subject ? `${label} ${subject}` : label;
 }
 
 /** Why the model says it is doing this, when it bothered to say. */

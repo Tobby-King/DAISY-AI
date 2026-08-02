@@ -119,6 +119,7 @@ print -r -- "\nInteractive mode (real pty)"
 # The CLI's real exit status is echoed into the transcript, because script(1)
 # reports its own status, not the child's.
 LAST_CODE=0
+DRIVE_RETRY=0
 drive() {  # drive <outfile> <input...>
   local out="$1"; shift
   local feeder="sleep 10"
@@ -140,7 +141,16 @@ drive() {  # drive <outfile> <input...>
   done
 
   LAST_CODE=$(grep -o 'DAISY_EXIT=[0-9]*' "$out" 2>/dev/null | tail -1 | cut -d= -f2)
-  [ -z "$LAST_CODE" ] && { LAST_CODE=timeout; print -r -- "  (never exited: $out)"; }
+  if [ -z "$LAST_CODE" ] && [ "$DRIVE_RETRY" -eq 0 ]; then
+    # macOS script(1) occasionally loses the first byte while handing the PTY
+    # to Inquirer. Retry the isolated drive once instead of reporting a product
+    # failure for a terminal setup race.
+    DRIVE_RETRY=1
+    drive "$out" "$@"
+    DRIVE_RETRY=0
+    return
+  fi
+  [ -z "$LAST_CODE" ] && { LAST_CODE=timeout; print -r -- "  (never exited after retry: $out)"; }
 }
 
 drive "$OUT/i-banner.txt" "/exit"

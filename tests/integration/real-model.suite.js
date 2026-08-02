@@ -123,7 +123,10 @@ async function main() {
       text: 'src/greet.js has a typo: it uses `nam` instead of `name`. Fix it with apply_patch.',
     });
     await waitFor(() => lastPost(wv.posted, 'end'), 300000);
-    const tools = wv.posted.filter((m) => m.type === 'tool').map((m) => m.text);
+    const tools = wv.posted
+      .filter((m) => m.type === 'step' && m.step?.kind === 'tool')
+      .map((m) => m.step.title)
+      .filter((title, index, all) => all.indexOf(title) === index);
     console.log(`        tools used: ${tools.join(' | ') || '(none)'}`);
     if (!tools.length) throw new Error('the real model produced no tool call at all');
   });

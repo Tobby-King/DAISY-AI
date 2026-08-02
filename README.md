@@ -23,6 +23,10 @@ commits.
 - Generates patches and edits files **after approval**
 - Deletes and renames files **after approval**, and can undo its own changes
 - Runs approved terminal commands and tests, and commits when you ask it to
+- Reads approved public documentation, images, PDFs and Word files; creates PDF/DOCX reports
+- Connects to project-configured MCP servers after reviewing the server command
+- Loads repository conventions from `DAISY.md` and reusable workflows from `.daisy/commands/*.md`
+- Tracks multi-step work, compacts old context, and can run approved commands in the background
 - Shows Git status and diffs, and summarises what changed
 - Suggests inline ghost-text completions as you type (optional, off by default)
 
@@ -32,6 +36,50 @@ Two modes:
 | --- | --- | --- |
 | **Plan** | list, read, search, find symbols, `git status`, `git diff`, explain, plan | write, patch, delete, rename, run commands, commit |
 | **Build** | everything in Plan, plus write, patch, delete, rename, run and commit — each needing approval | push to a remote |
+
+## Project configuration
+
+Put repository conventions in `DAISY.md` at the workspace root. DAISY includes the bounded text
+in every prompt, below its safety and mode rules. Reusable commands live in
+`.daisy/commands/name.md`; invoke one as `/name arguments`. `$ARGUMENTS` expands to the complete
+argument string and `$1` through `$9` expand individual words.
+
+MCP servers use the standard client protocol and are configured in `.daisy/mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "example": {
+      "command": "node",
+      "args": ["tools/example-mcp-server.js"],
+      "env": {}
+    }
+  }
+}
+```
+
+Because project files are not automatically trusted, DAISY shows and approves the exact server
+command before every connection. In Plan mode, it only calls tools whose MCP annotations mark
+them read-only.
+
+Optional `.daisy/hooks.json` hooks run approved direct-process commands before or after matching
+tools. Hooks are disabled by default and a failed `beforeTool` hook blocks the tool:
+
+```json
+{
+  "beforeTool": [{ "match": "apply_patch", "command": "npm run lint" }],
+  "afterTool": [{ "match": "write_file", "command": "npm test" }]
+}
+```
+
+Command allow and deny rules are user settings (`daisy.commandAllowlist` and
+`daisy.commandDenylist`) or the CLI environment variables `DAISY_COMMAND_ALLOWLIST` and
+`DAISY_COMMAND_DENYLIST`. Rules match exact commands or argument-boundary prefixes; a trailing
+`*` is accepted and deny rules always win. Dangerous command forms remain blocked regardless.
+
+Subagents are opt-in (`daisy.enableSubagents`) and read-only. At most three isolated workers can
+investigate independent questions concurrently. Keep the default off on memory-constrained
+machines: parallel local inference can exhaust VRAM even though the feature is bounded.
 
 ### Step-by-step narration
 

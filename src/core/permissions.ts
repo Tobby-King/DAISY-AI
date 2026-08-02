@@ -1,6 +1,7 @@
 import * as path from 'path';
 import * as fs from 'fs/promises';
 import { fail, ok, Mode, ToolName, ToolResult } from './types';
+import { isDocumentPath } from './documents';
 
 /** Directories and patterns never scanned, read or written. */
 export const IGNORED_DIRS = [
@@ -57,6 +58,51 @@ export function isBinaryPath(relPath: string): boolean {
   return BINARY_EXTENSIONS.has(path.extname(relPath).toLowerCase());
 }
 
+/**
+ * Images a vision model can actually decode. These stay in BINARY_EXTENSIONS
+ * so nothing tries to read them as text; this is the narrow opt-in used by the
+ * image path, which sends bytes to the model instead of into the prompt.
+ */
+const IMAGE_EXTENSIONS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp']);
+
+/**
+ * Documents whose text can be extracted. Like images they stay in
+ * BINARY_EXTENSIONS — nothing should ever read a PDF as raw text — but they
+ * get the same narrow opt-in so read_file can hand them to an extractor.
+ */
+const DOCUMENT_EXTENSIONS = new Set(['.pdf', '.docx']);
+
+export function isReadableDocumentPath(relPath: string): boolean {
+  return DOCUMENT_EXTENSIONS.has(path.extname(relPath).toLowerCase());
+}
+
+/** A document is still a workspace file: only the "is it text" test is waived. */
+export function resolveDocumentPath(workspaceRoot: string, candidate: string): ToolResult<string> {
+  const resolved = resolveWorkspacePath(workspaceRoot, candidate, { allowBinary: true });
+  if (!resolved.success) return resolved;
+  if (!isReadableDocumentPath(candidate)) {
+    return fail(`"${candidate}" is not a document DAISY can read (pdf, docx).`);
+  }
+  return resolved;
+}
+
+export function isImagePath(relPath: string): boolean {
+  return IMAGE_EXTENSIONS.has(path.extname(relPath).toLowerCase());
+}
+
+/**
+ * An image is still a workspace file: it must pass every boundary, secret and
+ * ignore rule. Only the "is it text" test is waived.
+ */
+export function resolveImagePath(workspaceRoot: string, candidate: string): ToolResult<string> {
+  const resolved = resolveWorkspacePath(workspaceRoot, candidate, { allowBinary: true });
+  if (!resolved.success) return resolved;
+  if (!isImagePath(candidate)) {
+    return fail(`"${candidate}" is not an image DAISY can read (png, jpg, gif, webp, bmp).`);
+  }
+  return resolved;
+}
+
 export function isIgnoredPath(relPath: string): boolean {
   const parts = relPath.split(path.sep).join('/').split('/');
   if (parts.some((p) => IGNORED_DIRS.includes(p))) return true;
@@ -110,7 +156,7 @@ export function resolveWorkspacePath(
 export async function validateWorkspaceRealPath(
   workspaceRoot: string,
   absolute: string,
-  opts: { forWrite?: boolean } = {},
+  opts: { forWrite?: boolean; allowImage?: boolean; allowDocument?: boolean } = {},
 ): Promise<ToolResult<string>> {
   const realRoot = await fs.realpath(workspaceRoot);
   const inside = (candidate: string) => {
@@ -122,7 +168,11 @@ export async function validateWorkspaceRealPath(
     const relative = path.relative(realRoot, candidate);
     if (isSecretPath(relative)) return fail(`Access denied: resolved path "${relative}" may contain credentials.`);
     if (isIgnoredPath(relative)) return fail(`Access denied: resolved path "${relative}" is ignored.`);
-    if (isBinaryPath(relative)) return fail(`Access denied: resolved path "${relative}" is binary.`);
+    // The resolved target must itself be an image, so a symlink named
+    // shot.png that points at malware.exe is still refused.
+    if (isBinaryPath(relative) && !(opts.allowImage && isImagePath(relative)) && !(opts.allowDocument && isDocumentPath(relative))) {
+      return fail(`Access denied: resolved path "${relative}" is binary.`);
+    }
     return ok(candidate);
   };
 
@@ -188,6 +238,22 @@ export function isSafeCommand(command: string): boolean {
   return SAFE_COMMANDS.some((safe) => trimmed === safe || trimmed.startsWith(safe + ' '));
 }
 
+/** Exact command or argument-boundary prefix matching; `*` is allowed only at the end. */
+export function matchesCommandRule(command: string, rule: string): boolean {
+  const value = command.trim();
+  const configured = rule.trim();
+  if (!configured) return false;
+  const prefix = configured.endsWith('*') ? configured.slice(0, -1).trimEnd() : configured;
+  if (!prefix) return false;
+  return value === prefix || value.startsWith(prefix + ' ');
+}
+
+export function commandPolicy(command: string, allow: string[], deny: string[]): 'deny' | 'allow' | 'ask' {
+  if (deny.some((rule) => matchesCommandRule(command, rule))) return 'deny';
+  if (allow.some((rule) => matchesCommandRule(command, rule))) return 'allow';
+  return 'ask';
+}
+
 /**
  * Validates a direct-process command. Returns the trimmed command when it is allowed
  * to be *proposed*; the user must still approve it before it runs.
@@ -217,7 +283,13 @@ const MUTATING_TOOLS: ToolName[] = [
   'delete_file',
   'rename_file',
   'run_command',
+  'start_command',
+  'stop_command',
   'git_commit',
+  // Writes a file to disk. fetch_url is absent deliberately: reading a public
+  // page changes nothing in the workspace, so plan mode may still research.
+  'download_file',
+  'write_document',
 ];
 
 export function isMutatingTool(tool: ToolName): boolean {

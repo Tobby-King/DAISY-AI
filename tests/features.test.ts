@@ -1,8 +1,9 @@
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
+import { execFileSync } from 'child_process';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { extractToolCall, extractToolCalls } from '../src/core/agent';
+import { extractToolCall, extractToolCalls, stripTranscriptEcho } from '../src/core/agent';
 import { buildIndex, extractSymbols, findSymbol, searchIndex, tokenize } from '../src/core/codeIndex';
 import { cleanSuggestion } from '../src/core/completion';
 import { readJournal, recordChange, undoLast } from '../src/core/history';
@@ -75,6 +76,30 @@ describe('several tool calls in one reply', () => {
 
   it('finds nothing in prose', () => {
     expect(extractToolCalls('I would use read_file here, but I already have the contents.')).toEqual([]);
+  });
+});
+
+describe('a model that parrots the transcript', () => {
+  it('drops a tool result the model invented for itself', () => {
+    // Observed against qwen2.5-coder:7b after ~19 turns: the reply ran past its
+    // own answer and predicted the next TOOL RESULT message.
+    const reply = [
+      'I will now update the task list with these steps.',
+      '',
+      'TOOL RESULT (todo_write) — success:',
+      'Task list updated successfully.',
+    ].join('\n');
+    expect(stripTranscriptEcho(reply)).toBe('I will now update the task list with these steps.');
+  });
+
+  it('leaves a genuine answer alone', () => {
+    const answer = 'The loop bound is wrong: `i <= items.length` reads one past the end.';
+    expect(stripTranscriptEcho(answer)).toBe(answer);
+  });
+
+  it('leaves prose that merely mentions tool results alone', () => {
+    const answer = 'Each tool result comes back to the model before it answers.';
+    expect(stripTranscriptEcho(answer)).toBe(answer);
   });
 });
 
@@ -179,7 +204,8 @@ describe('always-allow', () => {
   });
 
   it('is not inherited by a fresh session policy', () => {
-    expect(newSessionPolicy()).toEqual({ alwaysEdits: false, alwaysCommands: false });
+    // alwaysHosts starts empty too: network trust is never inherited either.
+    expect(newSessionPolicy()).toEqual({ alwaysEdits: false, alwaysCommands: false, alwaysHosts: new Set() });
   });
 });
 
@@ -276,6 +302,71 @@ describe('undo', () => {
     const journal = await readJournal(workspace);
     expect(journal[journal.length - 1].reversible).toBe(false);
     expect(journal[journal.length - 1].before).toBeNull();
+  });
+});
+
+describe('committing', () => {
+  const approvals: Approvals = {
+    async approveEdit() {
+      return 'once';
+    },
+    async approveCommand() {
+      return 'once';
+    },
+  };
+
+  function makeRepo(): void {
+    const git = (args: string) =>
+      execFileSync('git', ['-c', 'user.email=t@t', '-c', 'user.name=t', ...args.split(' ')], { cwd: workspace });
+    git('init -q');
+    git('add -A');
+    git('commit -qm base');
+  }
+
+  it('commits only after approval, and never pushes', async () => {
+    makeRepo();
+    fs.writeFileSync(path.join(workspace, 'src', 'math.ts'), 'export const addNumbers = () => 0;\n');
+
+    const declined = await executeTool({ tool: 'git_commit', args: { message: 'nope' } }, context());
+    expect(declined.success).toBe(false);
+
+    const committed = await executeTool(
+      { tool: 'git_commit', args: { message: 'Simplify addNumbers', reason: 'user asked' } },
+      context({ approvals }),
+    );
+    expect(committed.success).toBe(true);
+    expect(committed.data).toMatch(/Nothing was pushed/);
+
+    const log = execFileSync('git', ['log', '--oneline'], { cwd: workspace, encoding: 'utf8' });
+    expect(log).toContain('Simplify addNumbers');
+  });
+
+  it('says so when there is nothing to commit', async () => {
+    makeRepo();
+    const result = await executeTool({ tool: 'git_commit', args: { message: 'empty' } }, context({ approvals }));
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/nothing to commit/i);
+  });
+
+  it('refuses outside a repository', async () => {
+    const result = await executeTool({ tool: 'git_commit', args: { message: 'x' } }, context({ approvals }));
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/not a Git repository/);
+  });
+
+  it('never commits a credential file that appeared in the tree', async () => {
+    makeRepo();
+    fs.writeFileSync(path.join(workspace, '.env'), 'SECRET=shh\n');
+    fs.writeFileSync(path.join(workspace, 'src', 'math.ts'), 'export const addNumbers = () => 1;\n');
+
+    const committed = await executeTool({ tool: 'git_commit', args: { message: 'work' } }, context({ approvals }));
+    expect(committed.success).toBe(true);
+    const files = execFileSync('git', ['show', '--name-only', '--format=', 'HEAD'], {
+      cwd: workspace,
+      encoding: 'utf8',
+    });
+    expect(files).not.toContain('.env');
+    expect(files).toContain('src/math.ts');
   });
 });
 

@@ -4,7 +4,7 @@ import * as path from 'path';
 import { execFileSync } from 'child_process';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { checkpointWarning, gitDiff, gitStatus } from '../src/core/git';
-import { canUseTool, checkCommand, isSafeCommand, resolveWorkspacePath } from '../src/core/permissions';
+import { canUseTool, checkCommand, commandPolicy, isSafeCommand, matchesCommandRule, resolveWorkspacePath } from '../src/core/permissions';
 import { findRelevantFiles } from '../src/core/context';
 import { compileSearchRegex, executeTool, normaliseArgs, splitCommand, ToolContext } from '../src/core/tools';
 import { Approvals, DEFAULT_CONFIG, denyAll, normaliseConfig } from '../src/core/types';
@@ -17,6 +17,52 @@ beforeAll(() => {
   fs.writeFileSync(path.join(workspace, '.env'), 'SECRET=shh\n');
   fs.mkdirSync(path.join(workspace, 'src'));
   fs.writeFileSync(path.join(workspace, 'src', 'index.ts'), 'console.log("hi");\n');
+});
+
+describe('workflow tools', () => {
+  it('tracks a bounded todo list and enforces one active task', async () => {
+    const ctx = context();
+    const written = await executeTool({ tool: 'todo_write', args: { items: [
+      { task: 'Inspect', status: 'completed' },
+      { task: 'Fix', status: 'in_progress' },
+    ] } }, ctx);
+    expect(written.success).toBe(true);
+    expect((await executeTool({ tool: 'todo_read', args: {} }, ctx)).data).toContain('[>] Fix');
+    const invalid = await executeTool({ tool: 'todo_write', args: { items: [
+      { task: 'One', status: 'in_progress' }, { task: 'Two', status: 'in_progress' },
+    ] } }, ctx);
+    expect(invalid.success).toBe(false);
+  });
+
+  it('delegates only when bounded subagents are explicitly enabled', async () => {
+    const disabled = await executeTool({ tool: 'delegate_tasks', args: { tasks: ['inspect'] } }, context());
+    expect(disabled.success).toBe(false);
+    const enabled = context({
+      config: { ...DEFAULT_CONFIG, enableSubagents: true, maxSubagents: 2 },
+      delegateTasks: async (tasks) => tasks.map((task) => `answer:${task}`),
+    });
+    const result = await executeTool({ tool: 'delegate_tasks', args: { tasks: ['a', 'b', 'c'] } }, enabled);
+    expect(result.success).toBe(true);
+    expect(result.data).toContain('answer:a');
+    expect(result.data).toContain('answer:b');
+    expect(result.data).not.toContain('answer:c');
+  });
+
+  it('starts and polls an allowlisted background command', async () => {
+    const ctx = context({ config: { ...DEFAULT_CONFIG, commandAllowlist: ['node -e *'] } });
+    const started = await executeTool({
+      tool: 'start_command',
+      args: { command: 'node -e "setTimeout(console.log, 20, 42)"' },
+    }, ctx);
+    expect(started.success, started.error).toBe(true);
+    const id = /id "([a-f0-9]+)"/.exec(String(started.data))?.[1];
+    expect(id).toBeTruthy();
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    const status = await executeTool({ tool: 'command_status', args: { id } }, ctx);
+    expect(status.success).toBe(true);
+    expect(status.data).toMatch(/exit code 0/);
+    expect(status.data).toContain('42');
+  });
 });
 
 afterAll(() => {
@@ -260,6 +306,45 @@ describe('configuration limits', () => {
       });
     expect(normaliseConfig({ ...DEFAULT_CONFIG, maxToolActions: 999, contextTokens: 999999 }))
       .toMatchObject({ maxToolActions: 50, contextTokens: 131072 });
+  });
+});
+
+describe('persistent command policy', () => {
+  it('matches only exact commands and argument-boundary prefixes', () => {
+    expect(matchesCommandRule('npm test', 'npm test')).toBe(true);
+    expect(matchesCommandRule('npm test -- --runInBand', 'npm test *')).toBe(true);
+    expect(matchesCommandRule('npm testing', 'npm test *')).toBe(false);
+  });
+
+  it('gives deny rules precedence over allow rules', () => {
+    expect(commandPolicy('npm test -- --watch', ['npm test *'], ['npm test -- --watch'])).toBe('deny');
+    expect(commandPolicy('npm test -- --runInBand', ['npm test *'], [])).toBe('allow');
+    expect(commandPolicy('node script.js', ['npm test *'], [])).toBe('ask');
+  });
+
+  it('runs an allowlisted validation command without prompting', async () => {
+    const ctx = context();
+    ctx.config = { ...ctx.config, commandAllowlist: ['node -e *'] };
+    ctx.approvals = {
+      ...ctx.approvals,
+      async approveCommand() { throw new Error('approval should not be requested'); },
+    };
+    const result = await executeTool(
+      { tool: 'run_command', args: { command: 'node -e "process.exit(0)"' } },
+      ctx,
+    );
+    expect(result.success).toBe(true);
+  });
+
+  it('blocks a denylisted command before prompting', async () => {
+    const ctx = context();
+    ctx.config = { ...ctx.config, commandAllowlist: ['node -e *'], commandDenylist: ['node -e *'] };
+    const result = await executeTool(
+      { tool: 'run_command', args: { command: 'node -e "process.exit(0)"' } },
+      ctx,
+    );
+    expect(result.success).toBe(false);
+    expect(result.error).toMatch(/denylist/);
   });
 });
 

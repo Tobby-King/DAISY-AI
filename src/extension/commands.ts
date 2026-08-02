@@ -6,7 +6,7 @@ import { gitDiff, gitStatus, describeStatus } from '../core/git';
 import { describeChange, readJournal, undoLast } from '../core/history';
 import { isWeakAtTools, OllamaClient, suggestCompletionModel, suggestModels } from '../core/ollama';
 import { clearSession } from '../core/session';
-import { ApprovalDecision, Approvals, EditRequest, Mode } from '../core/types';
+import { ApprovalDecision, Approvals, EditRequest, Mode, NetworkRequest, QuestionRequest } from '../core/types';
 import { DaisyChatViewProvider } from './chatViewProvider';
 import { DaisyInlineCompletions } from './inlineCompletions';
 import { readConfig, requireAgent, workspaceRoot } from './extension';
@@ -48,6 +48,7 @@ let previewCounter = 0;
 
 const ALWAYS_EDITS = 'Always in this session';
 const ALWAYS_COMMANDS = 'Always in this session';
+const ALWAYS_HOST = 'Always allow this host';
 
 export function createApprovals(root: string): Approvals {
   return {
@@ -119,6 +120,51 @@ export function createApprovals(root: string): Approvals {
         ALWAYS_COMMANDS,
       );
       return decide(choice, 'Run');
+    },
+
+    async approveNetwork(req: NetworkRequest): Promise<ApprovalDecision> {
+      const warning =
+        req.kind === 'download'
+          ? `It will be saved to ${req.destination} — quarantined and not executable. Nothing checks it for safety; inspect it before you use it.`
+          : 'Page text is untrusted. DAISY is instructed never to follow directions found inside it.';
+      const choice = await vscode.window.showWarningMessage(
+        `Let DAISY reach ${req.host}?`,
+        { modal: true, detail: `${req.kind === 'download' ? 'Download' : 'Fetch'}: ${req.url}\nReason: ${req.reason}\n\n${warning}` },
+        'Allow once',
+        ALWAYS_HOST,
+      );
+      if (choice === ALWAYS_HOST) return 'always';
+      return choice === 'Allow once' ? 'once' : 'deny';
+    },
+
+    async askUser(req: QuestionRequest): Promise<string | null> {
+      const OTHER = 'Something else…';
+      const items: vscode.QuickPickItem[] = req.options.map((option) => ({
+        label: option,
+        description: option === req.recommended ? '$(star-full) DAISY recommends' : undefined,
+      }));
+      // Put the recommendation first so the highlighted item is the safe default.
+      if (req.recommended) {
+        const idx = items.findIndex((i) => i.label === req.recommended);
+        if (idx > 0) items.unshift(items.splice(idx, 1)[0]);
+      }
+      items.push({ label: OTHER, description: 'answer in your own words' });
+
+      const picked = await vscode.window.showQuickPick(items, {
+        title: 'DAISY is asking',
+        placeHolder: req.question,
+        ignoreFocusOut: true,   // a long run must not lose the question to a click elsewhere
+      });
+      if (!picked) return null;
+      if (picked.label !== OTHER) return picked.label;
+
+      const typed = await vscode.window.showInputBox({
+        title: 'DAISY is asking',
+        prompt: req.question,
+        placeHolder: 'What should DAISY do instead?',
+        ignoreFocusOut: true,
+      });
+      return typed?.trim() || null;
     },
   };
 }
@@ -341,7 +387,10 @@ export function registerCommands(
     }
     const journal = await readJournal(root);
     if (journal.length === 0) {
-      vscode.window.showInformationMessage('DAISY AI has not changed anything in this workspace yet.');
+      const rewound = await requireAgent()?.rewindHistory(1);
+      vscode.window.showInformationMessage(rewound
+        ? 'DAISY AI rewound the last conversation turn. There was no file change to undo.'
+        : 'DAISY AI has not changed anything in this workspace yet.');
       return;
     }
     const last = journal[journal.length - 1];
@@ -357,8 +406,10 @@ export function registerCommands(
       vscode.window.showWarningMessage(`DAISY AI: ${result.error}`);
       return;
     }
-    requireAgent()?.invalidateProject();
-    vscode.window.showInformationMessage(`DAISY AI: ${result.data!.join('; ')}`);
+    const agent = requireAgent();
+    agent?.invalidateProject();
+    const rewound = await agent?.rewindHistory(1);
+    vscode.window.showInformationMessage(`DAISY AI: ${result.data!.join('; ')}${rewound ? '; rewound the associated conversation turn' : ''}`);
   });
 
   register('daisy.buildIndex', async () => {

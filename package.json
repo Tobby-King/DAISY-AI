@@ -150,7 +150,7 @@
           "default": 16384,
           "minimum": 1024,
           "maximum": 131072,
-          "description": "Context window requested from Ollama. Ollama's own default is 4096 \u2014 smaller than DAISY's prompt, so it silently truncates the system prompt. A full 8-action run reaches about 16k tokens. Lower this if you run out of memory."
+          "description": "Context window requested from Ollama. Ollama's own default is 4096 — smaller than DAISY's prompt, so it silently truncates the system prompt. A full 8-action run reaches about 16k tokens. Lower this if you run out of memory."
         },
         "daisy.keepAlive": {
           "type": "string",
@@ -176,6 +176,62 @@
           "type": "string",
           "default": "",
           "description": "Model used for inline suggestions. Leave empty to auto-detect a small coder model. A 1.5B or 3B model is much faster here than a 7B."
+        },
+        "daisy.visionModel": {
+          "type": "string",
+          "default": "",
+          "description": "Vision model used to read images (e.g. llava:7b). Leave empty to auto-detect an installed one."
+        },
+        "daisy.allowNetwork": {
+          "type": "boolean",
+          "default": false,
+          "description": "Let DAISY read the internet. OFF by default — DAISY is local-only unless you enable this. Requests are GET only and never send your code; each host is approved separately. Web pages are untrusted input, so treat anything DAISY reports from one with the same suspicion you would give the page itself."
+        },
+        "daisy.allowedHosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Hosts DAISY may reach without asking (e.g. \"docs.python.org\"). Empty means ask every time."
+        },
+        "daisy.commandAllowlist": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Exact commands or argument-boundary prefixes that may run without approval. A trailing * is accepted. Deny rules always win."
+        },
+        "daisy.commandDenylist": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "description": "Exact commands or argument-boundary prefixes that DAISY must never run. A trailing * is accepted."
+        },
+        "daisy.summarizeContext": {
+          "type": "boolean",
+          "default": true,
+          "description": "Use the local model to compact older conversation turns when the context fills, preserving decisions and unresolved work instead of silently dropping them."
+        },
+        "daisy.enableSubagents": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow up to maxSubagents isolated read-only workers to investigate independent questions concurrently. Off by default because parallel local inference can exhaust VRAM."
+        },
+        "daisy.maxSubagents": {
+          "type": "number",
+          "default": 2,
+          "minimum": 1,
+          "maximum": 3,
+          "description": "Maximum concurrent read-only subagents."
+        },
+        "daisy.enableProjectHooks": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run .daisy/hooks.json beforeTool/afterTool commands. Off by default for cloned repositories; every hook still uses command deny/allow/approval policy. A failed beforeTool hook blocks the tool."
         }
       }
     }
@@ -196,10 +252,13 @@
     "package:extension": "npm run build && vsce package"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.30.0",
     "chalk": "^4.1.2",
     "commander": "^12.1.0",
+    "docx": "^9.7.1",
     "fast-glob": "^3.3.2",
     "inquirer": "^8.2.6",
+    "mammoth": "^1.12.0",
     "zod": "^3.23.8"
   },
   "devDependencies": {

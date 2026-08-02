@@ -26,6 +26,16 @@ export function readConfig(): DaisyConfig {
     keepAlive: cfg.get<string>('keepAlive') || DEFAULT_CONFIG.keepAlive,
     useCodeIndex: cfg.get<boolean>('useCodeIndex') ?? true,
     embeddingModel: cfg.get<string>('embeddingModel') || '',
+    visionModel: cfg.get<string>('visionModel') || '',
+    // Leaving the machine is opt-in; normaliseConfig only accepts a literal true.
+    allowNetwork: cfg.get<boolean>('allowNetwork') === true,
+    allowedHosts: cfg.get<string[]>('allowedHosts') ?? [],
+    commandAllowlist: cfg.get<string[]>('commandAllowlist') ?? [],
+    commandDenylist: cfg.get<string[]>('commandDenylist') ?? [],
+    summarizeContext: cfg.get<boolean>('summarizeContext') ?? true,
+    enableSubagents: cfg.get<boolean>('enableSubagents') === true,
+    maxSubagents: cfg.get<number>('maxSubagents') ?? 2,
+    enableProjectHooks: cfg.get<boolean>('enableProjectHooks') === true,
   };
 }
 
