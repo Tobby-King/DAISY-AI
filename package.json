@@ -1,0 +1,186 @@
+{
+  "name": "daisy-ai",
+  "displayName": "DAISY AI",
+  "description": "Local AI coding assistant powered by Ollama. CLI + VS Code extension sharing one core.",
+  "version": "0.1.0",
+  "publisher": "daisy-ai",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20",
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Machine Learning",
+    "Other"
+  ],
+  "icon": "media/icon.png",
+  "main": "./dist/extension/extension.js",
+  "bin": {
+    "daisy": "./dist/cli/index.js"
+  },
+  "activationEvents": [],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "daisy",
+          "title": "DAISY AI",
+          "icon": "media/daisy.svg"
+        }
+      ]
+    },
+    "views": {
+      "daisy": [
+        {
+          "id": "daisy.chatView",
+          "name": "Chat",
+          "type": "webview"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "daisy.openChat",
+        "title": "DAISY: Open Chat"
+      },
+      {
+        "command": "daisy.explainSelection",
+        "title": "DAISY: Explain Selected Code"
+      },
+      {
+        "command": "daisy.fixSelection",
+        "title": "DAISY: Fix Selected Code"
+      },
+      {
+        "command": "daisy.refactorSelection",
+        "title": "DAISY: Refactor Selected Code"
+      },
+      {
+        "command": "daisy.generateTests",
+        "title": "DAISY: Generate Tests"
+      },
+      {
+        "command": "daisy.explainFile",
+        "title": "DAISY: Explain Current File"
+      },
+      {
+        "command": "daisy.planChange",
+        "title": "DAISY: Plan Project Change"
+      },
+      {
+        "command": "daisy.showGitDiff",
+        "title": "DAISY: Show Git Diff"
+      },
+      {
+        "command": "daisy.selectModel",
+        "title": "DAISY: Select Model"
+      },
+      {
+        "command": "daisy.checkOllama",
+        "title": "DAISY: Check Ollama Connection"
+      }
+    ],
+    "menus": {
+      "editor/context": [
+        {
+          "command": "daisy.explainSelection",
+          "group": "daisy@1",
+          "when": "editorHasSelection"
+        },
+        {
+          "command": "daisy.fixSelection",
+          "group": "daisy@2",
+          "when": "editorHasSelection"
+        },
+        {
+          "command": "daisy.refactorSelection",
+          "group": "daisy@3",
+          "when": "editorHasSelection"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "DAISY AI",
+      "properties": {
+        "daisy.ollamaHost": {
+          "type": "string",
+          "default": "http://localhost:11434",
+          "description": "Base URL of the local Ollama server."
+        },
+        "daisy.defaultCodingModel": {
+          "type": "string",
+          "default": "",
+          "description": "Model used for code generation, edits and patches. Leave empty to auto-detect a Qwen coder model."
+        },
+        "daisy.defaultReasoningModel": {
+          "type": "string",
+          "default": "",
+          "description": "Model used for planning, debugging analysis and explanations. Leave empty to auto-detect. Prefer an instruct or coder model: reasoning-style models (r1) ignore DAISY's tools and answer from memory."
+        },
+        "daisy.maxToolActions": {
+          "type": "number",
+          "default": 8,
+          "minimum": 1,
+          "maximum": 50,
+          "description": "Maximum number of tool actions DAISY may take per request."
+        },
+        "daisy.requireCommandApproval": {
+          "type": "boolean",
+          "default": true,
+          "description": "Ask before running commands. When disabled, only recognized validation commands may run."
+        },
+        "daisy.requireEditApproval": {
+          "type": "boolean",
+          "default": true,
+          "description": "Ask before writing or patching any file."
+        },
+        "daisy.contextTokens": {
+          "type": "number",
+          "default": 16384,
+          "minimum": 1024,
+          "maximum": 131072,
+          "description": "Context window requested from Ollama. Ollama's own default is 4096 — smaller than DAISY's prompt, so it silently truncates the system prompt. A full 8-action run reaches about 16k tokens. Lower this if you run out of memory."
+        },
+        "daisy.keepAlive": {
+          "type": "string",
+          "default": "30m",
+          "description": "How long Ollama keeps the model in memory between requests. Longer avoids a slow reload on each request."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "dev:cli": "tsx src/cli/index.ts",
+    "build": "tsc && npm run bundle:extension",
+    "bundle:extension": "esbuild src/extension/extension.ts --bundle --platform=node --format=cjs --external:vscode --sourcemap --outfile=dist/extension/extension.js",
+    "test": "vitest run --config vitest.config.mts",
+    "typecheck": "tsc --noEmit",
+    "watch": "tsc --watch",
+    "test:extension": "node tests/integration/extension.suite.js",
+    "test:webview": "node tests/integration/webview.suite.js",
+    "test:cli": "tests/integration/cli.suite.sh",
+    "test:real": "node tests/integration/real-model.suite.js",
+    "test:integration": "npm run build && npm run test:extension && npm run test:webview && npm run test:cli",
+    "test:all": "npm run typecheck && npm test && npm run test:integration",
+    "package:extension": "vsce package --allow-missing-repository"
+  },
+  "dependencies": {
+    "chalk": "^4.1.2",
+    "commander": "^12.1.0",
+    "fast-glob": "^3.3.2",
+    "inquirer": "^8.2.6",
+    "simple-git": "^3.27.0",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/inquirer": "^8.2.10",
+    "@types/node": "^20.14.0",
+    "@types/vscode": "^1.85.0",
+    "@vscode/vsce": "^3.2.1",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.6.3",
+    "vitest": "^4.1.10"
+  }
+}

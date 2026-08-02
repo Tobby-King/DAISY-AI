@@ -1,0 +1,771 @@
+'use strict';
+/**
+ * Drives DAISY's *compiled* extension (dist/extension/extension.js) against a
+ * fake `vscode` module and a scripted Ollama server. Nothing here is a
+ * re-implementation: every assertion runs the real shipped code.
+ */
+const Module = require('module');
+const path = require('path');
+const fs = require('fs');
+const os = require('os');
+const assert = require('assert');
+
+const PROJECT = path.resolve(__dirname, '..', '..');  // repo root
+const FAKE_VSCODE = path.join(__dirname, 'fake-vscode.js');
+
+// Make `require('vscode')` resolve to the fake before loading the extension.
+const originalResolve = Module._resolveFilename;
+Module._resolveFilename = function (request, ...rest) {
+  if (request === 'vscode') return FAKE_VSCODE;
+  return originalResolve.call(this, request, ...rest);
+};
+
+const vscode = require(FAKE_VSCODE);
+const { hooks } = vscode;
+const { createFakeOllama, fence } = require(path.join(__dirname, 'fake-ollama.js'));
+
+/* ------------------------------------------------------------ test runner */
+
+const results = [];
+let currentGroup = '';
+const group = (name) => (currentGroup = name);
+
+async function test(name, fn) {
+  try {
+    await fn();
+    results.push({ group: currentGroup, name, ok: true });
+    console.log(`  PASS  ${name}`);
+  } catch (err) {
+    results.push({ group: currentGroup, name, ok: false, error: err.message });
+    console.log(`  FAIL  ${name}\n        ${String(err.message).split('\n').join('\n        ')}`);
+  }
+}
+
+/* ------------------------------------------------------------- workspace */
+
+function makeWorkspace() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'daisy-ws-'));
+  fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, 'src', 'math.js'),
+    [
+      'function average(numbers) {',
+      '  let total = 0;',
+      '  for (let i = 0; i <= numbers.length; i++) {',
+      '    total += numbers[i];',
+      '  }',
+      '  return total / numbers.length;',
+      '}',
+      '',
+      'module.exports = { average };',
+      '',
+    ].join('\n'),
+  );
+  fs.writeFileSync(
+    path.join(root, 'package.json'),
+    JSON.stringify({ name: 'ws', version: '1.0.0', scripts: { test: 'node -e "0"' } }, null, 2),
+  );
+  return root;
+}
+
+const CONFIG = {
+  'daisy.ollamaHost': 'http://localhost:11434',
+  'daisy.defaultCodingModel': '',
+  'daisy.defaultReasoningModel': '',
+  'daisy.maxToolActions': 8,
+  'daisy.requireCommandApproval': true,
+  'daisy.requireEditApproval': true,
+};
+
+function makeContext() {
+  return { subscriptions: [], extensionUri: vscode.Uri.file(PROJECT), extensionPath: PROJECT };
+}
+
+/** A minimal stand-in for a VS Code editor with an optional selection. */
+function makeEditor(root, relPath, startLine, endLine) {
+  const full = path.join(root, relPath);
+  const text = fs.readFileSync(full, 'utf8');
+  const lines = text.split('\n');
+  const hasSelection = startLine !== undefined;
+  return {
+    document: {
+      uri: vscode.Uri.file(full),
+      languageId: 'javascript',
+      getText: (sel) => (sel && !sel.isEmpty ? lines.slice(startLine, endLine + 1).join('\n') : text),
+    },
+    selection: {
+      isEmpty: !hasSelection,
+      start: { line: startLine || 0, character: 0 },
+      end: { line: endLine || 0, character: 0 },
+    },
+  };
+}
+
+/** Captures everything the extension posts to the webview. */
+function makeWebviewView() {
+  const posted = [];
+  let receive = () => {};
+  const view = {
+    webview: {
+      options: {},
+      html: '',
+      cspSource: 'vscode-resource:',
+      asWebviewUri: (u) => u,
+      onDidReceiveMessage(fn) {
+        receive = fn;
+        return { dispose() {} };
+      },
+      postMessage(msg) {
+        posted.push(msg);
+        return Promise.resolve(true);
+      },
+    },
+    onDidDispose() {
+      return { dispose() {} };
+    },
+    show() {},
+  };
+  return { view, posted, send: (msg) => receive(msg) };
+}
+
+const waitFor = async (fn, ms = 8000) => {
+  const start = Date.now();
+  for (;;) {
+    if (fn()) return true;
+    if (Date.now() - start > ms) throw new Error('timed out waiting for condition');
+    await new Promise((r) => setTimeout(r, 20));
+  }
+};
+
+const lastPost = (posted, type) => [...posted].reverse().find((m) => m.type === type);
+const textOf = (posted, type) =>
+  posted.filter((m) => m.type === type).map((m) => m.text).join('');
+
+/* ------------------------------------------------------------------ main */
+
+async function main() {
+  const ollama = createFakeOllama();
+  const host = await ollama.listen();
+  process.env.OLLAMA_HOST = host; // resolveHost() prefers the env var
+  console.log(`fake Ollama listening on ${host}\n`);
+
+  const extension = require(path.join(PROJECT, 'dist/extension/extension.js'));
+
+  let root = makeWorkspace();
+  vscode.reset(root, CONFIG);
+  let context = makeContext();
+
+  /* ============================================================ activation */
+  group('Activation');
+
+  await test('activate() runs without throwing (circular imports resolve)', () => {
+    extension.activate(context);
+  });
+
+  await test('registers all 10 contributed commands', () => {
+    const expected = [
+      'daisy.openChat', 'daisy.explainSelection', 'daisy.fixSelection',
+      'daisy.refactorSelection', 'daisy.generateTests', 'daisy.explainFile',
+      'daisy.planChange', 'daisy.showGitDiff', 'daisy.selectModel', 'daisy.checkOllama',
+    ];
+    const missing = expected.filter((id) => !hooks.commands.has(id));
+    assert.deepStrictEqual(missing, [], `missing: ${missing.join(', ')}`);
+    const pkg = JSON.parse(fs.readFileSync(path.join(PROJECT, 'package.json'), 'utf8'));
+    const declared = pkg.contributes.commands.map((c) => c.command).sort();
+    assert.deepStrictEqual([...hooks.commands.keys()].sort(), declared,
+      'registered commands must match package.json exactly');
+  });
+
+  await test('registers the daisy-preview content provider', () => {
+    assert.ok(hooks.contentProviders.has('daisy-preview'), 'no daisy-preview provider');
+  });
+
+  await test('registers the chat webview provider under daisy.chatView', () => {
+    assert.strictEqual(hooks.webviewProvider.id, 'daisy.chatView');
+  });
+
+  await test('cross-module call through the circular import works at runtime', () => {
+    // commands.js -> extension.js -> commands.js; all three must be live.
+    assert.strictEqual(extension.workspaceRoot(), root);
+    assert.strictEqual(extension.readConfig().ollamaHost, host);
+    assert.ok(extension.getAgent(), 'getAgent() returned undefined');
+  });
+
+  /* =============================================================== webview */
+  group('Chat webview');
+
+  const wv = makeWebviewView();
+  const provider = hooks.webviewProvider.provider;
+
+  await test('resolveWebviewView produces HTML with a CSP nonce and inline script', () => {
+    provider.resolveWebviewView(wv.view);
+    const html = wv.view.webview.html;
+    assert.ok(html.includes('Content-Security-Policy'), 'no CSP meta tag');
+    const nonce = /nonce-([A-Za-z0-9]+)/.exec(html);
+    assert.ok(nonce, 'no nonce in CSP');
+    assert.ok(html.includes(`<script nonce="${nonce[1]}">`), 'script nonce does not match CSP nonce');
+    assert.ok(wv.view.webview.options.enableScripts, 'scripts not enabled');
+    assert.ok(html.includes('acquireVsCodeApi'), 'webview script missing');
+  });
+
+  await test('"ready" message triggers a status post with models and connection', async () => {
+    await wv.send({ type: 'ready' });
+    await waitFor(() => lastPost(wv.posted, 'status'));
+    const status = lastPost(wv.posted, 'status');
+    assert.strictEqual(status.connected, true, 'should be connected to fake Ollama');
+    assert.strictEqual(status.workspace, path.basename(root));
+    assert.deepStrictEqual(status.models, ['qwen2.5-coder:7b', 'deepseek-r1:7b']);
+    assert.strictEqual(status.mode, 'plan');
+    // suggestModels() now routes reasoning to a *tool-capable* model, so with
+    // this model set both modes land on qwen — deepseek-r1 is never auto-picked.
+    assert.strictEqual(status.model, 'qwen2.5-coder:7b', 'plan mode should route to the tool-capable model');
+  });
+
+  await test('reasoning routing skips deepseek-r1 in favour of a tool-capable model', () => {
+    const { suggestModels } = require(path.join(PROJECT, 'dist/core/ollama.js'));
+    const only = suggestModels([{ name: 'deepseek-r1:7b', size: 1 }, { name: 'qwen2.5-coder:7b', size: 1 }]);
+    assert.strictEqual(only.reasoning, 'qwen2.5-coder:7b', 'deepseek-r1 must not be the reasoning pick');
+    const withLlama = suggestModels([
+      { name: 'qwen2.5-coder:7b', size: 1 }, { name: 'deepseek-r1:7b', size: 1 }, { name: 'llama3.1:8b', size: 1 },
+    ]);
+    assert.strictEqual(withLlama.coding, 'qwen2.5-coder:7b');
+    assert.strictEqual(withLlama.reasoning, 'llama3.1:8b', 'a tool-capable llama should win reasoning');
+  });
+
+  await test('a plain question streams tokens and ends cleanly', async () => {
+    wv.posted.length = 0;
+    ollama.state.script = ['This project computes averages.'];
+    await wv.send({ type: 'ask', text: 'What does this project do?' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+    assert.ok(lastPost(wv.posted, 'user'), 'no user echo');
+    assert.ok(textOf(wv.posted, 'token').includes('computes averages'), 'tokens not streamed');
+    const busy = wv.posted.filter((m) => m.type === 'busy').map((m) => m.value);
+    assert.deepStrictEqual(busy, [true, false], 'busy must toggle on then off');
+  });
+
+  await test('a tool call surfaces a tool line in the transcript', async () => {
+    wv.posted.length = 0;
+    ollama.state.script = [
+      fence({ tool: 'read_file', args: { path: 'src/math.js' } }),
+      'The average function has an off-by-one error.',
+    ];
+    await wv.send({ type: 'ask', text: 'Check src/math.js for bugs' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+    const tools = wv.posted.filter((m) => m.type === 'tool').map((m) => m.text);
+    assert.ok(tools.some((t) => t.startsWith('read_file')), `no read_file tool line, got: ${tools}`);
+    assert.ok(hooks.outputLines.some((l) => l.startsWith('tool read_file')), 'output channel not written');
+  });
+
+  await test('a greeting does not send DAISY reading files', async () => {
+    // Regression: "HELLO" against a folder of several projects used to preload
+    // an unrelated notebook and spend the context window on it.
+    wv.posted.length = 0;
+    ollama.state.script = ['Hi! Ask me anything about this project.'];
+    await wv.send({ type: 'ask', text: 'HELLO' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+
+    const notices = wv.posted.filter((m) => m.type === 'notice').map((m) => m.text);
+    assert.ok(!notices.some((n) => /relevant file/i.test(n)),
+      `a greeting still preloaded files: ${JSON.stringify(notices)}`);
+    // The system prompt *mentions* PRELOADED FILE CONTENTS as instructions, so
+    // only the user turns tell us whether anything was actually preloaded.
+    const userTurns = ollama.state.requests[ollama.state.requests.length - 1].messages
+      .filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+    assert.ok(!/PRELOADED FILE CONTENTS — DAISY already read/.test(userTurns),
+      'file contents were preloaded for a greeting');
+  });
+
+  await test('a real question still gets grounded in the project', async () => {
+    wv.posted.length = 0;
+    ollama.state.script = ['It sums the array and divides by its length.'];
+    await wv.send({ type: 'ask', text: 'what does the average function in src/math.js do?' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+
+    const userTurns = ollama.state.requests[ollama.state.requests.length - 1].messages
+      .filter((m) => m.role === 'user').map((m) => m.content).join('\n');
+    assert.ok(/PRELOADED FILE CONTENTS — DAISY already read/.test(userTurns), 'a real question lost its grounding');
+    assert.ok(/function average/.test(userTurns), 'the relevant file was not preloaded');
+  });
+
+  await test('mode switch to build is reflected in status', async () => {
+    wv.posted.length = 0;
+    await wv.send({ type: 'mode', mode: 'build' });
+    await waitFor(() => lastPost(wv.posted, 'status'));
+    const status = lastPost(wv.posted, 'status');
+    assert.strictEqual(status.mode, 'build');
+    assert.strictEqual(status.model, 'qwen2.5-coder:7b', 'build mode should route to the coding model');
+    await wv.send({ type: 'mode', mode: 'plan' });
+  });
+
+  await test('an explicit model override is used and survives until the mode changes', async () => {
+    wv.posted.length = 0;
+    await wv.send({ type: 'model', model: 'deepseek-r1:7b' });
+    ollama.state.script = ['Answered by the override.'];
+    await wv.send({ type: 'ask', text: 'ping' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+    const req = ollama.state.requests[ollama.state.requests.length - 1];
+    assert.strictEqual(req.model, 'deepseek-r1:7b', 'the picked model was ignored');
+    assert.strictEqual(lastPost(wv.posted, 'end').model, 'deepseek-r1:7b', 'end payload reports the wrong model');
+
+    // Switching mode clears the override (chatViewProvider resets it).
+    await wv.send({ type: 'mode', mode: 'plan' });
+    ollama.state.script = ['Back to auto.'];
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'ping again' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+    const req2 = ollama.state.requests[ollama.state.requests.length - 1];
+    assert.strictEqual(req2.model, 'qwen2.5-coder:7b', 'override should reset on mode change');
+  });
+
+  // The Stop button is exercised in three parts: the abort, the feedback it
+  // gives, and what the cancelled turn leaves behind in the conversation.
+  let stopPosted = [];
+
+  await test('stop truly aborts the stream and unblocks the UI', async () => {
+    wv.posted.length = 0;
+    ollama.state.tokenDelayMs = 40;
+    const scripted = 'x'.repeat(1200);
+    ollama.state.script = [scripted];
+    const started = Date.now();
+    const run = wv.send({ type: 'ask', text: 'Write something long' });
+    await waitFor(() => wv.posted.some((m) => m.type === 'token'));
+    await wv.send({ type: 'stop' });
+    await waitFor(() => lastPost(wv.posted, 'end'), 10000);
+    await run;
+    ollama.state.tokenDelayMs = 0;
+    stopPosted = [...wv.posted];
+
+    const received = textOf(wv.posted, 'token');
+    assert.ok(received.length < scripted.length,
+      `stream was not truncated (${received.length}/${scripted.length} chars arrived)`);
+    assert.ok(Date.now() - started < 2000, 'stop did not shorten the run');
+    assert.strictEqual(lastPost(wv.posted, 'busy').value, false, 'stayed busy after stop');
+    assert.ok(lastPost(wv.posted, 'end'), 'run never ended');
+  });
+
+  await test('stop tells the user the run was cancelled', () => {
+    const notices = stopPosted.filter((m) => m.type === 'notice').map((m) => m.text);
+    assert.ok(notices.some((n) => /stopping/i.test(n)), 'no "Stopping…" feedback');
+    assert.ok(notices.some((n) => /cancel/i.test(n)),
+      `only "Stopping…" is shown; the run never confirms it stopped. Notices: ${JSON.stringify(notices)}`);
+  });
+
+  await test('an aborted partial reply is not kept as the answer', async () => {
+    ollama.state.script = ['Follow-up answer.'];
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'what did you just say?' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+    const req = ollama.state.requests[ollama.state.requests.length - 1];
+    const assistantTurns = req.messages.filter((m) => m.role === 'assistant').map((m) => m.content);
+    const truncated = assistantTurns.find((c) => /^x+$/.test(c.trim()));
+    assert.ok(!truncated,
+      `the cancelled run's partial output was stored in history as a complete answer: ${JSON.stringify(String(truncated).slice(0, 40))}…`);
+  });
+
+  /* ========================================================= edit approval */
+  group('Diff approval flow');
+
+  await test('an update opens a real-vs-proposed diff and applies on Apply', async () => {
+    const before = fs.readFileSync(path.join(root, 'src/math.js'), 'utf8');
+    hooks.diffCalls.length = 0;
+    hooks.answers.message.push('Apply');
+    ollama.state.script = [
+      fence({
+        tool: 'apply_patch',
+        args: {
+          path: 'src/math.js',
+          reason: 'fix the off-by-one',
+          patch: '<<<<<<< SEARCH\n  for (let i = 0; i <= numbers.length; i++) {\n=======\n  for (let i = 0; i < numbers.length; i++) {\n>>>>>>> REPLACE',
+        },
+      }),
+      'Fixed the loop bound.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'mode', mode: 'build' });
+    await wv.send({ type: 'ask', text: 'Fix the off-by-one in src/math.js' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+
+    assert.strictEqual(hooks.diffCalls.length, 1, 'vscode.diff was not opened');
+    const call = hooks.diffCalls[0];
+    assert.strictEqual(call.left.scheme, 'file', 'left pane must be the real file');
+    assert.strictEqual(call.left.fsPath, path.join(root, 'src/math.js'));
+    assert.strictEqual(call.right.scheme, 'daisy-preview', 'right pane must be the preview');
+    assert.ok(/math\.js \(update\)/.test(call.title), `unexpected diff title: ${call.title}`);
+
+    const provided = hooks.contentProviders.get('daisy-preview').provideTextDocumentContent(call.right);
+    assert.ok(provided.includes('i < numbers.length'), 'preview does not contain the proposed text');
+    assert.ok(provided.length > 0, 'preview pane would render EMPTY');
+
+    const after = fs.readFileSync(path.join(root, 'src/math.js'), 'utf8');
+    assert.notStrictEqual(after, before, 'file was not modified after Apply');
+    assert.ok(after.includes('i < numbers.length'), 'patch not applied');
+
+    const summary = lastPost(wv.posted, 'end').summary;
+    assert.ok(/src\/math\.js/.test(summary), `changed-file summary missing: ${summary}`);
+  });
+
+  await test('dismissing the modal leaves the file untouched', async () => {
+    const before = fs.readFileSync(path.join(root, 'src/math.js'), 'utf8');
+    hooks.answers.message.push(undefined); // user pressed Escape
+    ollama.state.script = [
+      fence({
+        tool: 'apply_patch',
+        args: {
+          path: 'src/math.js',
+          reason: 'rename the variable',
+          patch: '<<<<<<< SEARCH\n  let total = 0;\n=======\n  let sum = 0;\n>>>>>>> REPLACE',
+        },
+      }),
+      'You declined the change.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'Rename total to sum' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+    const after = fs.readFileSync(path.join(root, 'src/math.js'), 'utf8');
+    assert.strictEqual(after, before, 'file changed despite the user declining');
+    assert.strictEqual(lastPost(wv.posted, 'end').summary, '', 'declined edit was reported as a change');
+  });
+
+  await test('creating a new file diffs against an empty left pane', async () => {
+    hooks.diffCalls.length = 0;
+    hooks.answers.message.push('Apply');
+    ollama.state.script = [
+      fence({
+        tool: 'write_file',
+        args: { path: 'src/strings.js', reason: 'add a helper', content: 'exports.cap = (s) => s.toUpperCase();\n' },
+      }),
+      'Created src/strings.js.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'Create src/strings.js' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+
+    assert.strictEqual(hooks.diffCalls.length, 1, 'no diff opened for a create');
+    const call = hooks.diffCalls[0];
+    assert.strictEqual(call.left.scheme, 'daisy-preview', 'left pane should be an empty preview, not a file');
+    assert.ok(/\(create\)/.test(call.title), `unexpected title: ${call.title}`);
+    const providerFn = hooks.contentProviders.get('daisy-preview');
+    assert.strictEqual(providerFn.provideTextDocumentContent(call.left), '', 'left pane should be empty');
+    assert.ok(providerFn.provideTextDocumentContent(call.right).includes('toUpperCase'), 'right pane empty');
+    assert.ok(fs.existsSync(path.join(root, 'src/strings.js')), 'file was not created');
+  });
+
+  await test('preview URIs stay unique so a second diff does not show stale content', () => {
+    const p = hooks.contentProviders.get('daisy-preview');
+    const seen = new Set(hooks.diffCalls.map((c) => c.right.path));
+    assert.strictEqual(seen.size, hooks.diffCalls.length, 'preview keys collided');
+    assert.strictEqual(p.provideTextDocumentContent(vscode.Uri.from({ scheme: 'daisy-preview', path: '/nope' })), '',
+      'unknown preview key should render empty, not throw');
+  });
+
+  await test('an edit to a file with unsaved changes is refused, not applied', async () => {
+    // The core writes straight to disk, so applying over a dirty editor would
+    // silently discard the user's own work.
+    const target = path.join(root, 'src/math.js');
+    const before = fs.readFileSync(target, 'utf8');
+    vscode.openDocument(target, { dirty: true });
+
+    hooks.diffCalls.length = 0;
+    hooks.messages.length = 0;
+    hooks.answers.message.push(undefined); // dismiss the "unsaved changes" warning
+    ollama.state.script = [
+      fence({
+        tool: 'apply_patch',
+        args: {
+          path: 'src/math.js',
+          reason: 'tidy the loop',
+          patch: '<<<<<<< SEARCH\n  let total = 0;\n=======\n  let sum = 0;\n>>>>>>> REPLACE',
+        },
+      }),
+      'I stopped because the file has unsaved changes.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'Tidy up src/math.js' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+
+    const warned = hooks.messages.find((m) => /unsaved changes/i.test(m.text));
+    assert.ok(warned, 'no warning about the unsaved file');
+    assert.ok(warned.items.includes('Save Now'), 'no "Save Now" option offered');
+    assert.strictEqual(hooks.diffCalls.length, 0, 'a diff was opened despite the unsaved guard');
+    assert.strictEqual(fs.readFileSync(target, 'utf8'), before, 'the unsaved file was overwritten');
+  });
+
+  await test('choosing "Save Now" saves the file and still declines that edit', async () => {
+    hooks.textDocuments.length = 0;
+    const target = path.join(root, 'src/math.js');
+    const doc = vscode.openDocument(target, { dirty: true });
+    const before = fs.readFileSync(target, 'utf8');
+
+    hooks.answers.message.push('Save Now');
+    ollama.state.script = [
+      fence({
+        tool: 'apply_patch',
+        args: {
+          path: 'src/math.js',
+          reason: 'tidy the loop',
+          patch: '<<<<<<< SEARCH\n  let total = 0;\n=======\n  let sum = 0;\n>>>>>>> REPLACE',
+        },
+      }),
+      'Saved — ask me again and I will apply it.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'Tidy up src/math.js again' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+
+    assert.ok(hooks.saved.includes(target), 'the document was not saved');
+    assert.strictEqual(doc.isDirty, false, 'the document is still marked dirty');
+    assert.strictEqual(fs.readFileSync(target, 'utf8'), before,
+      'the edit should still be declined on this pass, so the user can re-ask');
+    hooks.textDocuments.length = 0;
+  });
+
+  /* ==================================================== command execution */
+  group('Command integration');
+
+  await test('an approved command runs as a captured workspace process', async () => {
+    hooks.answers.message.push('Run');
+    ollama.state.script = [
+      fence({ tool: 'run_command', args: { command: 'npm test', reason: 'validate the fix' } }),
+      'Started the test run.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'Run the tests' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+
+    const modal = hooks.messages.filter((m) => m.modal).pop();
+    assert.ok(/npm test/.test(modal.text), `no approval modal for the command: ${modal && modal.text}`);
+    assert.strictEqual(hooks.terminals.length, 0, 'captured commands should not create a terminal');
+    assert.strictEqual(hooks.terminalWrites.length, 0, 'captured commands should not write to a terminal');
+    const resultRequest = ollama.state.requests[ollama.state.requests.length - 1];
+    assert.ok(resultRequest.messages.some((m) => /Exit code 0/.test(m.content)),
+      'the command result was not returned to the model');
+  });
+
+  await test('a second command also runs without creating a terminal', async () => {
+    hooks.answers.message.push('Run');
+    ollama.state.script = [
+      fence({ tool: 'run_command', args: { command: 'npm run build', reason: 'check the build' } }),
+      'Started the build.',
+    ];
+    wv.posted.length = 0;
+    await wv.send({ type: 'ask', text: 'Build it' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+    assert.strictEqual(hooks.terminals.length, 0, 'a terminal was unexpectedly created');
+    assert.strictEqual(hooks.terminalWrites.length, 0);
+  });
+
+  await test('declining a command runs nothing', async () => {
+    hooks.answers.message.push(undefined);
+    ollama.state.script = [
+      fence({ tool: 'run_command', args: { command: 'node -e "process.exit(0)"', reason: 'check runtime' } }),
+      'Understood, not running it.',
+    ];
+    wv.posted.length = 0;
+    const writesBefore = hooks.terminalWrites.length;
+    await wv.send({ type: 'ask', text: 'Clean the build dir' });
+    await waitFor(() => lastPost(wv.posted, 'end'));
+    assert.strictEqual(hooks.terminalWrites.length, writesBefore, 'a declined command was executed');
+    await wv.send({ type: 'mode', mode: 'plan' });
+  });
+
+  /* ====================================================== editor commands */
+  group('Editor commands');
+
+  const promptFor = () => {
+    const req = ollama.state.requests[ollama.state.requests.length - 1];
+    return req.messages[req.messages.length - 1].content;
+  };
+  const systemFor = () => {
+    const req = ollama.state.requests[ollama.state.requests.length - 1];
+    return req.messages[0].content;
+  };
+
+  await test('Explain Selected Code sends the selection in plan mode', async () => {
+    hooks.activeTextEditor = makeEditor(root, 'src/math.js', 0, 6);
+    ollama.state.script = ['It sums an array and divides by its length.'];
+    wv.posted.length = 0;
+    await vscode.commands.executeCommand('daisy.explainSelection');
+    await waitFor(() => lastPost(wv.posted, 'end'));
+    const prompt = promptFor();
+    assert.ok(/Explain this javascript code from src\/math\.js:1-7/.test(prompt), `bad prompt: ${prompt.slice(0, 120)}`);
+    assert.ok(prompt.includes('function average'), 'the selected code was not included');
+    assert.ok(/MODE: PLAN/.test(systemFor()), 'explain must run read-only');
+  });
+
+  await test('Fix Selected Code switches the agent into build mode', async () => {
+    ollama.state.script = ['The loop bound is wrong.'];
+    wv.posted.length = 0;
+    await vscode.commands.executeCommand('daisy.fixSelection');
+    await waitFor(() => lastPost(wv.posted, 'end'));
+    assert.ok(/MODE: BUILD/.test(systemFor()), 'fix must run in build mode');
+    assert.ok(/apply_patch/.test(promptFor()), 'fix prompt should steer toward apply_patch');
+  });
+
+  await test('Refactor Selected Code runs in build mode', async () => {
+    ollama.state.script = ['Extracted a helper.'];
+    wv.posted.length = 0;
+    await vscode.commands.executeCommand('daisy.refactorSelection');
+    await waitFor(() => lastPost(wv.posted, 'end'));
+    assert.ok(/Refactor this javascript code/.test(promptFor()));
+    assert.ok(/MODE: BUILD/.test(systemFor()));
+  });
+
+  await test('Generate Tests asks for the project test layout', async () => {
+    ollama.state.script = ['Here are the tests.'];
+    wv.posted.length = 0;
+    await vscode.commands.executeCommand('daisy.generateTests');
+    await waitFor(() => lastPost(wv.posted, 'end'));
+    assert.ok(/Write tests for this javascript code/.test(promptFor()));
+    assert.ok(/list_files/.test(promptFor()), 'should tell the model to inspect the layout first');
+  });
+
+  await test('Explain Current File uses the whole file, not a selection', async () => {
+    hooks.activeTextEditor = makeEditor(root, 'src/math.js'); // no selection
+    ollama.state.script = ['This file exports average().'];
+    wv.posted.length = 0;
+    await vscode.commands.executeCommand('daisy.explainFile');
+    await waitFor(() => lastPost(wv.posted, 'end'));
+    assert.ok(/Read src\/math\.js and explain/.test(promptFor()), `bad prompt: ${promptFor().slice(0, 120)}`);
+  });
+
+  await test('Plan Project Change reads the input box and plans', async () => {
+    hooks.answers.inputBox.push('Add input validation');
+    ollama.state.script = ['1. Validate inputs.\n2. Add tests.'];
+    wv.posted.length = 0;
+    await vscode.commands.executeCommand('daisy.planChange');
+    await waitFor(() => lastPost(wv.posted, 'end'));
+    assert.ok(/numbered implementation plan for: Add input validation/.test(promptFor()));
+    assert.ok(/MODE: PLAN/.test(systemFor()));
+  });
+
+  await test('Plan Project Change does nothing when the input box is dismissed', async () => {
+    hooks.answers.inputBox.push(undefined);
+    const before = ollama.state.requests.length;
+    await vscode.commands.executeCommand('daisy.planChange');
+    assert.strictEqual(ollama.state.requests.length, before, 'a dismissed input box still ran the agent');
+  });
+
+  await test('editor commands warn instead of throwing with no open editor', async () => {
+    hooks.activeTextEditor = undefined;
+    hooks.messages.length = 0;
+    await vscode.commands.executeCommand('daisy.explainSelection');
+    const warn = hooks.messages.pop();
+    assert.ok(warn && /open a file first/i.test(warn.text), 'no "open a file first" warning');
+  });
+
+  /* ======================================================= other commands */
+  group('Model, connection and Git commands');
+
+  await test('Check Ollama Connection reports the installed models', async () => {
+    hooks.messages.length = 0;
+    hooks.outputLines.length = 0;
+    await vscode.commands.executeCommand('daisy.checkOllama');
+    const info = hooks.messages.find((m) => m.kind === 'info');
+    assert.ok(info && /qwen2\.5-coder:7b/.test(info.text), `no model list in the toast: ${info && info.text}`);
+    assert.ok(hooks.outputLines.some((l) => /^Connected\. Models:/.test(l)), 'output channel missing the connect line');
+  });
+
+  await test('Check Ollama Connection offers the download page when Ollama is down', async () => {
+    const goodHost = process.env.OLLAMA_HOST;
+    process.env.OLLAMA_HOST = 'http://127.0.0.1:1'; // nothing listening
+    hooks.messages.length = 0;
+    hooks.answers.message.push('Open Download Page');
+    await vscode.commands.executeCommand('daisy.checkOllama');
+    const err = hooks.messages.find((m) => m.kind === 'error');
+    assert.ok(err && /cannot reach Ollama/i.test(err.text), 'no unreachable error');
+    assert.ok(err.items.includes('Open Download Page'), 'no download button');
+    assert.ok(hooks.externalOpens.some((u) => /ollama\.com\/download/.test(u)), 'download page not opened');
+    process.env.OLLAMA_HOST = goodHost;
+  });
+
+  await test('Select Model writes the chosen model to workspace settings', async () => {
+    hooks.quickPicks.length = 0;
+    hooks.messages.length = 0;
+    hooks.answers.quickPick.push((rec) => rec.items.find((i) => i.key === 'defaultCodingModel'));
+    hooks.answers.quickPick.push((rec) => rec.items.find((i) => i.label === 'qwen2.5-coder:7b'));
+    await vscode.commands.executeCommand('daisy.selectModel');
+
+    assert.strictEqual(hooks.quickPicks.length, 2, 'expected two quick picks');
+    const suggested = hooks.quickPicks[1].items.find((i) => i.label === 'qwen2.5-coder:7b');
+    assert.strictEqual(suggested.description, 'suggested for coding', 'coding suggestion not tagged');
+    const update = hooks.configUpdates.pop();
+    assert.strictEqual(update.key, 'defaultCodingModel');
+    assert.strictEqual(update.value, 'qwen2.5-coder:7b');
+    assert.strictEqual(update.target, vscode.ConfigurationTarget.Workspace);
+    assert.ok(hooks.messages.some((m) => m.kind === 'info' && /Coding model set to/.test(m.text)));
+  });
+
+  await test('Select Model aborts cleanly when the picker is dismissed', async () => {
+    const before = hooks.configUpdates.length;
+    hooks.answers.quickPick.push(undefined);
+    await vscode.commands.executeCommand('daisy.selectModel');
+    assert.strictEqual(hooks.configUpdates.length, before, 'dismissing still wrote settings');
+  });
+
+  await test('changing configuration refreshes the agent and status', async () => {
+    wv.posted.length = 0;
+    await vscode.workspace.getConfiguration('daisy').update('maxToolActions', 3);
+    await waitFor(() => lastPost(wv.posted, 'status'));
+    assert.strictEqual(extension.getAgent().config.maxToolActions, 3, 'agent did not pick up the new config');
+  });
+
+  await test('Show Git Diff warns when the folder is not a Git repo', async () => {
+    hooks.messages.length = 0;
+    hooks.openedDocs.length = 0;
+    await vscode.commands.executeCommand('daisy.showGitDiff');
+    assert.strictEqual(hooks.openedDocs.length, 0, 'opened a diff document for a non-repo');
+    assert.ok(hooks.messages.some((m) => m.kind === 'warning'), 'no warning for a non-repo folder');
+  });
+
+  await test('Show Git Diff opens a diff document in a real repo', async () => {
+    const { execSync } = require('child_process');
+    const opts = { cwd: root, stdio: 'ignore' };
+    execSync('git init -q', opts);
+    execSync('git -c user.email=t@t -c user.name=t add -A', opts);
+    execSync('git -c user.email=t@t -c user.name=t commit -qm base', opts);
+    fs.appendFileSync(path.join(root, 'src/math.js'), '\n// touched by the test\n');
+
+    hooks.openedDocs.length = 0;
+    hooks.shownDocs.length = 0;
+    await vscode.commands.executeCommand('daisy.showGitDiff');
+    assert.strictEqual(hooks.openedDocs.length, 1, 'no diff document opened');
+    const doc = hooks.openedDocs[0];
+    assert.strictEqual(doc.language, 'diff', 'document language is not "diff"');
+    assert.ok(doc.content.startsWith('# '), 'missing the status header');
+    assert.ok(/touched by the test/.test(doc.content), 'diff body does not include the change');
+    assert.strictEqual(hooks.shownDocs.length, 1, 'document was never shown');
+  });
+
+  /* ===================================================== no-folder guards */
+  group('No-folder guards');
+
+  await test('commands refuse to run with no folder open', async () => {
+    vscode.reset(undefined, CONFIG);
+    const ctx2 = makeContext();
+    extension.deactivate();
+    extension.activate(ctx2);
+    hooks.messages.length = 0;
+    await vscode.commands.executeCommand('daisy.showGitDiff');
+    assert.ok(hooks.messages.some((m) => /open a folder or workspace first/i.test(m.text)),
+      'no guard message with no workspace');
+    assert.strictEqual(extension.getAgent(), undefined, 'agent built without a workspace');
+  });
+
+  /* ================================================================ report */
+  await ollama.close();
+  try { fs.rmSync(root, { recursive: true, force: true }); } catch {}
+
+  const failed = results.filter((r) => !r.ok);
+  console.log(`\n${'='.repeat(64)}`);
+  console.log(`${results.length - failed.length}/${results.length} passed`);
+  if (failed.length) {
+    console.log('\nFailures:');
+    for (const f of failed) console.log(`  [${f.group}] ${f.name}\n      ${f.error}`);
+  }
+  process.exit(failed.length ? 1 : 0);
+}
+
+main().catch((err) => {
+  console.error('HARNESS CRASHED:', err);
+  process.exit(2);
+});
