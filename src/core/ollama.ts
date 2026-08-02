@@ -371,7 +371,10 @@ export function suggestModels(models: OllamaModel[]): { coding: string; reasonin
     return undefined;
   };
 
-  const coding = find(/qwen.*coder/i, /qwen/i, /coder/i, /codellama/i) ?? names[0] ?? '';
+  // A purpose-built code model beats a general one at this job, so opencoder
+  // ranks above a bare qwen tag — but below qwen2.5-coder, which is the pair
+  // DAISY has actually been tested against.
+  const coding = find(/qwen.*coder/i, /opencoder/i, /coder/i, /qwen/i, /codellama/i) ?? names[0] ?? '';
   const toolCapable = find(
     /qwen.*(instruct|chat)/i,
     /llama3\.[13]/i,
@@ -416,9 +419,13 @@ export function supportsFillInMiddle(model: string): boolean {
 
 /** Picks the best installed model for inline completions. */
 export function suggestCompletionModel(names: string[]): string {
+  // Small first: a suggestion that arrives after you have typed the next line
+  // is worse than none, so a 1.5–3B coder outranks a 7B one here.
   const patterns = [
     /qwen2\.5-coder.*(1\.5b|3b)/i,
+    /opencoder.*1\.5b/i,
     /qwen.*coder/i,
+    /opencoder/i,
     /deepseek-coder/i,
     /codegemma/i,
     /codellama/i,

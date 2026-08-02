@@ -119,9 +119,17 @@ print -r -- "\nInteractive mode (real pty)"
 # The CLI's real exit status is echoed into the transcript, because script(1)
 # reports its own status, not the child's.
 LAST_CODE=0
-DRIVE_RETRY=0
 drive() {  # drive <outfile> <input...>
   local out="$1"; shift
+
+  # Input MUST be paced: inquirer reads whatever is already buffered into a
+  # single readline, so several lines sent at once run only the first and drop
+  # the rest silently — which surfaces later as an unrelated check failing.
+  #
+  # Waiting for the transcript to fall quiet instead of sleeping does not work:
+  # the prompt redraws continuously, so the file never stops growing and every
+  # wait runs to its timeout (measured: 29s for the first line alone). Fixed
+  # pacing it is, with margins wide enough for a slow banner.
   local feeder="sleep 10"
   for line in "$@"; do
     feeder+="; printf '%s\\n' ${(q)line}; sleep 4"
@@ -133,24 +141,15 @@ drive() {  # drive <outfile> <input...>
   wait $pid
   kill $watcher 2>/dev/null; wait $watcher 2>/dev/null
 
-  # script(1) can still be flushing the transcript when wait returns; asserting
-  # against a half-written file shows up as a phantom failure.
+  # script(1) can still be flushing when wait returns; asserting against a
+  # half-written transcript shows up as a phantom failure.
   local settle=0
   while [ $settle -lt 50 ] && ! grep -q 'DAISY_EXIT=' "$out" 2>/dev/null; do
     sleep 0.1; settle=$((settle+1))
   done
 
   LAST_CODE=$(grep -o 'DAISY_EXIT=[0-9]*' "$out" 2>/dev/null | tail -1 | cut -d= -f2)
-  if [ -z "$LAST_CODE" ] && [ "$DRIVE_RETRY" -eq 0 ]; then
-    # macOS script(1) occasionally loses the first byte while handing the PTY
-    # to Inquirer. Retry the isolated drive once instead of reporting a product
-    # failure for a terminal setup race.
-    DRIVE_RETRY=1
-    drive "$out" "$@"
-    DRIVE_RETRY=0
-    return
-  fi
-  [ -z "$LAST_CODE" ] && { LAST_CODE=timeout; print -r -- "  (never exited after retry: $out)"; }
+  [ -z "$LAST_CODE" ] && { LAST_CODE=timeout; print -r -- "  (never exited: $out)"; }
 }
 
 drive "$OUT/i-banner.txt" "/exit"
