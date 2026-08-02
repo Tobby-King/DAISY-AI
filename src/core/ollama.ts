@@ -405,7 +405,9 @@ export function suggestVisionModel(models: OllamaModel[], configured?: string): 
 
 /** True for models that will not reliably drive DAISY's tool protocol. */
 export function isWeakAtTools(model: string): boolean {
-  return /r1|reason|think/i.test(model);
+  // qwq and marco-o1 are reasoning models whose names say nothing about it,
+  // so they need naming explicitly or they slip through as ordinary picks.
+  return /r1|reason|think|qwq|marco-o1/i.test(model);
 }
 
 /**
@@ -414,7 +416,10 @@ export function isWeakAtTools(model: string): boolean {
  * noticeably worse but still usable.
  */
 export function supportsFillInMiddle(model: string): boolean {
-  return /qwen.*coder|codellama|deepseek.*coder|starcoder|codegemma|codestral|stable-?code/i.test(model);
+  // opencoder belongs here: suggestCompletionModel ranks it for inline
+  // completions, so omitting it meant a model could be picked and then driven
+  // without the suffix its template accepts.
+  return /qwen.*coder|opencoder|codellama|deepseek.*coder|starcoder|codegemma|codestral|stable-?code/i.test(model);
 }
 
 /** Picks the best installed model for inline completions. */
